@@ -918,9 +918,10 @@ static int i915_bo_import(struct bo *bo, struct drv_import_fd_data *data)
 
 		ret = drmIoctl(bo->drv->fd, DRM_IOCTL_I915_GEM_GET_TILING, &gem_get_tiling);
 		if (ret) {
-			drv_gem_bo_destroy(bo);
+			int error = errno ? -errno : -EIO;
+			drv_bo_rollback_locked(bo);
 			drv_loge("DRM_IOCTL_I915_GEM_GET_TILING failed.\n");
-			return ret;
+			return error;
 		}
 		bo->meta.tiling = gem_get_tiling.tiling_mode;
 	}

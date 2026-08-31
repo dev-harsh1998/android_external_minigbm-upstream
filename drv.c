@@ -423,6 +423,19 @@ static void drv_bo_discard(struct bo *bo)
 		bo->drv->backend->bo_destroy(bo);
 }
 
+void drv_bo_rollback_locked(struct bo *bo)
+{
+	/* PRIME may have returned a handle already owned by a live BO. The caller
+	 * holds buffer_table_lock across the import, including backend callbacks. */
+	void *refs;
+	if (bo->inode && !drmHashLookup(bo->drv->buffer_table, bo->inode, &refs)) {
+		if (bo->drv->backend->bo_release)
+			bo->drv->backend->bo_release(bo);
+		return;
+	}
+	drv_bo_discard(bo);
+}
+
 static int drv_bo_register_new(struct bo *bo)
 {
 	struct driver *drv = bo->drv;
@@ -440,7 +453,7 @@ static int drv_bo_register_new(struct bo *bo)
 	if (!ret)
 		ret = drv_bo_acquire_locked(bo);
 	if (ret)
-		drv_bo_discard(bo);
+		drv_bo_rollback_locked(bo);
 	pthread_mutex_unlock(&drv->buffer_table_lock);
 	return ret;
 }
@@ -586,7 +599,7 @@ struct bo *drv_bo_import(struct driver *drv, struct drv_import_fd_data *data)
 		}
 		ret = drv_bo_acquire_locked(bo);
 		if (ret)
-			drv_bo_discard(bo);
+			drv_bo_rollback_locked(bo);
 	}
 	pthread_mutex_unlock(&drv->buffer_table_lock);
 	if (ret) {
