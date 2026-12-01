@@ -26,6 +26,7 @@
 /* Alignment values are based on SDM845 Gfx IP */
 #define DEFAULT_ALIGNMENT 64
 #define BUFFER_SIZE_ALIGN 4096
+#define MAX_TEXTURE_2D_SIZE 16384
 
 #define VENUS_STRIDE_ALIGN 128
 #define VENUS_SCANLINE_ALIGN 16
@@ -98,6 +99,14 @@ static int msm_calculate_layout(struct bo *bo)
 	height = bo->meta.height;
 	if (!width || !height || width > INT32_MAX || height > INT32_MAX)
 		return -EINVAL;
+
+	if (width > MAX_TEXTURE_2D_SIZE || height > MAX_TEXTURE_2D_SIZE) {
+		const bool is_blob = bo->meta.format == DRM_FORMAT_R8 && height == 1;
+		const uint32_t max_blob_size = UINT32_MAX & ~(DEFAULT_ALIGNMENT - 1);
+
+		if (!is_blob || width > max_blob_size)
+			return -EINVAL;
+	}
 
 	/* NV12 format requires extra padding with platform
 	 * specific alignments for venus driver
@@ -480,6 +489,11 @@ static void *msm_bo_map(struct bo *bo, struct vma *vma, uint32_t map_flags)
 		    req.offset);
 }
 
+static uint32_t msm_get_max_texture_2d_size(struct driver *drv)
+{
+	return MAX_TEXTURE_2D_SIZE;
+}
+
 const struct backend backend_msm = {
 	.name = "msm",
 	.init = msm_init,
@@ -494,5 +508,6 @@ const struct backend backend_msm = {
 	.bo_flush = msm_bo_flush,
 	.unmap_after_flush = true,
 	.resolve_format_and_use_flags = drv_resolve_format_and_use_flags_helper,
+	.get_max_texture_2d_size = msm_get_max_texture_2d_size,
 };
 #endif /* DRV_MSM */
