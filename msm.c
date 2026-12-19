@@ -360,7 +360,7 @@ static bool msm_use_cached(uint64_t use_flags)
 }
 
 #if defined(__aarch64__)
-static int msm_cache_op(struct mapping *mapping)
+static void msm_cache_range(void *ptr, size_t length)
 {
 	uint64_t ctr, line;
 	uintptr_t addr, end;
@@ -368,20 +368,49 @@ static int msm_cache_op(struct mapping *mapping)
 	__asm__ volatile("mrs %0, ctr_el0" : "=r"(ctr));
 	line = 4ull << ((ctr >> 16) & 0xf);
 
-	addr = (uintptr_t)mapping->vma->addr & ~(uintptr_t)(line - 1);
-	end = (uintptr_t)mapping->vma->addr + mapping->vma->length;
+	addr = (uintptr_t)ptr & ~(uintptr_t)(line - 1);
+	end = (uintptr_t)ptr + length;
 
 	/* Clean and invalidate to the point of coherency. */
 	__asm__ volatile("dsb ish" ::: "memory");
 	for (; addr < end; addr += line)
 		__asm__ volatile("dc civac, %0" ::"r"(addr) : "memory");
 	__asm__ volatile("dsb ish" ::: "memory");
+}
+
+static int msm_cache_op(struct mapping *mapping)
+{
+	msm_cache_range(mapping->vma->addr, mapping->vma->length);
 	return 0;
+}
+
+static void msm_clean_new_bo(struct bo *bo, uint32_t handle, uint64_t size)
+{
+	struct drm_msm_gem_info req = { 0 };
+	uint8_t *ptr;
+	uint64_t off;
+
+	req.handle = handle;
+	if (drmIoctl(bo->drv->fd, DRM_IOCTL_MSM_GEM_INFO, &req))
+		return;
+
+	ptr = mmap(0, size, PROT_READ, MAP_SHARED, bo->drv->fd, req.offset);
+	if (ptr == MAP_FAILED)
+		return;
+
+	for (off = 0; off < size; off += 4096)
+		(void)*(volatile uint8_t *)(ptr + off);
+	msm_cache_range(ptr, size);
+	munmap(ptr, size);
 }
 #else
 static int msm_cache_op(struct mapping *mapping)
 {
 	return 0;
+}
+
+static void msm_clean_new_bo(struct bo *bo, uint32_t handle, uint64_t size)
+{
 }
 #endif
 
@@ -433,6 +462,9 @@ static int msm_create_from_metadata(struct bo *bo)
 	}
 
 	bo->handle.u32 = req.handle;
+
+	if (bo->meta.cached)
+		msm_clean_new_bo(bo, req.handle, req.size);
 
 	return 0;
 }
