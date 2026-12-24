@@ -44,11 +44,11 @@ void *drv_array_append(struct drv_array *array, void *data)
 	void *item;
 
 	if (array->size >= array->allocations) {
+		size_t bytes;
 		if (array->allocations > UINT32_MAX / 2 ||
-		    array->allocations > SIZE_MAX / sizeof(*array->items) / 2)
+		    __builtin_mul_overflow(2 * array->allocations, sizeof(*array->items), &bytes))
 			return NULL;
-		void **new_items = realloc(array->items,
-					   2 * array->allocations * sizeof(*array->items));
+		void **new_items = realloc(array->items, bytes);
 		if (!new_items)
 			return NULL;
 		array->items = new_items;

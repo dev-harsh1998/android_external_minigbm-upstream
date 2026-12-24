@@ -56,7 +56,8 @@ struct cros_gralloc_buffer_descriptor {
 
 constexpr uint32_t cros_gralloc_magic = 0xABCDDCBA;
 constexpr uint32_t handle_data_size =
-    ((sizeof(struct cros_gralloc_handle) - offsetof(cros_gralloc_handle, fds[0])) / sizeof(int));
+    (sizeof(cros_gralloc_handle) - sizeof(native_handle_t)) / sizeof(int);
+static_assert(sizeof(native_handle_t) + handle_data_size * sizeof(int) == sizeof(cros_gralloc_handle));
 
 uint32_t cros_gralloc_convert_format(int32_t format);
 

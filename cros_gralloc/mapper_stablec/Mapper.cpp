@@ -341,7 +341,8 @@ int32_t CrosGrallocMapperV5::getStandardMetadata(buffer_handle_t _Nonnull buffer
     }
 
     if (!outData) outDataSize = 0;
-    if (standardType < 0 || static_cast<uint64_t>(standardType) > SIZE_MAX)
+    if (standardType < 0 || static_cast<uint64_t>(standardType) >=
+                                    ndk::internal::enum_values<StandardMetadataType>.size())
         return -AIMAPPER_ERROR_UNSUPPORTED;
     int32_t retValue = -AIMAPPER_ERROR_BAD_BUFFER;
     mDriver->with_buffer(bufferHandle, [&](cros_gralloc_buffer* crosBuffer) {
