@@ -198,12 +198,16 @@ uint32_t cros_gralloc_convert_map_usage(uint64_t usage)
 
 cros_gralloc_handle_t cros_gralloc_convert_handle(buffer_handle_t handle)
 {
-	if (sizeof(native_handle_t) + (sizeof(int) * (handle->numFds + handle->numInts)) !=
-	    sizeof(struct cros_gralloc_handle))
+	/* Validate the native header before reading any of the vendor payload. */
+	if (!handle || handle->version != sizeof(native_handle_t) || handle->numFds <= 0 ||
+	    handle->numFds > DRV_MAX_FDS ||
+	    handle->numInts != static_cast<int>(handle_data_size) - handle->numFds)
 		return nullptr;
 
 	auto hnd = reinterpret_cast<cros_gralloc_handle_t>(handle);
-	if (!hnd || hnd->magic != cros_gralloc_magic)
+	if (hnd->magic != cros_gralloc_magic || !hnd->width || !hnd->height ||
+	    hnd->width > INT32_MAX || hnd->height > INT32_MAX ||
+	    hnd->reserved_region_size >= hnd->total_size || hnd->reserved_region_size > INT32_MAX)
 		return nullptr;
 
 	if (hnd->num_planes == 0 || hnd->num_planes > DRV_MAX_PLANES) {
@@ -215,6 +219,10 @@ cros_gralloc_handle_t cros_gralloc_convert_handle(buffer_handle_t handle)
 	// if hnd->reserved_region_size > 0, handle->numFds is hnd->num_planes + 1
 	if ((uint32_t)handle->numFds != hnd->num_planes + (hnd->reserved_region_size > 0))
 		return nullptr;
+	for (int i = 0; i < handle->numFds; ++i) {
+		if (hnd->fds[i] < 0)
+			return nullptr;
+	}
 
 	return hnd;
 }

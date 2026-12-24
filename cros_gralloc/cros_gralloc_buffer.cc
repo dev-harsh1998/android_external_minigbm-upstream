@@ -12,6 +12,7 @@
 #include <cutils/native_handle.h>
 
 #include <cstring>
+#include <new>
 
 #include "cros_gralloc_buffer_metadata.h"
 
@@ -35,7 +36,7 @@ cros_gralloc_buffer::create(struct bo *acquire_bo,
 	}
 
 	std::unique_ptr<cros_gralloc_buffer> buffer(
-	    new cros_gralloc_buffer(acquire_bo, acquire_hnd));
+	    new (std::nothrow) cros_gralloc_buffer(acquire_bo, acquire_hnd));
 	if (!buffer) {
 		ALOGE("Failed to create cros_gralloc_buffer: failed to allocate.");
 		native_handle_close(acquire_hnd);
@@ -456,6 +457,8 @@ int32_t cros_gralloc_buffer::flush()
 
 int32_t cros_gralloc_buffer::get_reserved_region(void **addr, uint64_t *size) const
 {
+	*addr = nullptr;
+	*size = 0;
 	if (hnd_->reserved_region_size == 0) {
 		ALOGE("Buffer does not have reserved region.");
 		return -EINVAL;
@@ -473,13 +476,14 @@ int32_t cros_gralloc_buffer::get_reserved_region(void **addr, uint64_t *size) co
 	}
 
 	if (!reserved_region_addr_) {
-		reserved_region_addr_ =
-		    mmap(nullptr, hnd_->reserved_region_size, PROT_WRITE | PROT_READ, MAP_SHARED,
-			 reserved_region_fd, 0);
-		if (reserved_region_addr_ == MAP_FAILED) {
-			ALOGE("Failed to mmap reserved region: %s.", strerror(errno));
-			return -errno;
+		void *mapped = mmap(nullptr, hnd_->reserved_region_size, PROT_WRITE | PROT_READ,
+				    MAP_SHARED, reserved_region_fd, 0);
+		if (mapped == MAP_FAILED) {
+			const int error = errno;
+			ALOGE("Failed to mmap reserved region: %s.", strerror(error));
+			return -error;
 		}
+		reserved_region_addr_ = mapped;
 	}
 
 	*addr = reserved_region_addr_;
@@ -500,6 +504,8 @@ int32_t cros_gralloc_buffer::get_client_reserved_region(void **client_reserved_r
 				     sizeof(struct cros_gralloc_buffer_metadata));
 	*client_reserved_region_size =
 	    *client_reserved_region_size - sizeof(struct cros_gralloc_buffer_metadata);
+	if (!*client_reserved_region_size)
+		*client_reserved_region_addr = nullptr;
 	return 0;
 }
 

@@ -15,7 +15,6 @@
 
 #include "cros_gralloc/gralloc4/CrosGralloc4Utils.h"
 
-using aidl::android::hardware::common::NativeHandle;
 using BufferDescriptorInfoV4 =
         android::hardware::graphics::mapper::V4_0::IMapper::BufferDescriptorInfo;
 
@@ -30,21 +29,27 @@ inline ndk::ScopedAStatus ToBinderStatus(AllocationError error) {
 
 ndk::ScopedAStatus convertToCrosDescriptor(const BufferDescriptorInfo& info,
                                            struct cros_gralloc_buffer_descriptor& crosDescriptor) {
+    if (info.width <= 0 || info.height <= 0 || info.layerCount <= 0 || info.reservedSize < 0) {
+        return ToBinderStatus(AllocationError::BAD_DESCRIPTOR);
+    }
+    const char* name = reinterpret_cast<const char*>(info.name.data());
     const BufferDescriptorInfoV4 mapperV4Descriptor = {
-        .name{reinterpret_cast<const char*>(info.name.data())},
+        .name{std::string(name, strnlen(name, info.name.size() - 1))},
         .width = static_cast<uint32_t>(info.width),
         .height = static_cast<uint32_t>(info.height),
         .layerCount = static_cast<uint32_t>(info.layerCount),
         .format = static_cast<::android::hardware::graphics::common::V1_2::PixelFormat>(info.format),
         .usage = static_cast<uint64_t>(info.usage),
-        .reservedSize = 0,
+        .reservedSize = static_cast<uint64_t>(info.reservedSize),
     };
     if (convertToCrosDescriptor(mapperV4Descriptor, &crosDescriptor)) {
         return ToBinderStatus(AllocationError::UNSUPPORTED);
     }
 
+    if (info.additionalOptions.size() > 1) return ToBinderStatus(AllocationError::UNSUPPORTED);
     for (const auto& option : info.additionalOptions) {
-        if (option.name != STANDARD_METADATA_DATASPACE) {
+        if (option.name != STANDARD_METADATA_DATASPACE || option.value < INT32_MIN ||
+            option.value > INT32_MAX) {
             return ToBinderStatus(AllocationError::UNSUPPORTED);
         }
         crosDescriptor.dataspace = static_cast<common::Dataspace>(option.value);
@@ -68,6 +73,7 @@ void Allocator::releaseBufferAndHandle(native_handle_t* handle) {
 
 ndk::ScopedAStatus Allocator::allocate(const std::vector<uint8_t>& encodedDescriptor, int32_t count,
                                        allocator::AllocationResult* outResult) {
+    *outResult = {};
     if (!mDriver) {
         ALOGE("Failed to allocate. Driver is uninitialized.\n");
         return ToBinderStatus(AllocationError::NO_RESOURCES);
@@ -76,7 +82,8 @@ ndk::ScopedAStatus Allocator::allocate(const std::vector<uint8_t>& encodedDescri
     BufferDescriptorInfoV4 mapperV4Descriptor;
 
     int ret = ::android::gralloc4::decodeBufferDescriptorInfo(encodedDescriptor, &mapperV4Descriptor);
-    if (ret) {
+    if (ret || !mapperV4Descriptor.width || !mapperV4Descriptor.height ||
+        !mapperV4Descriptor.layerCount) {
         ALOGE("Failed to allocate. Failed to decode buffer descriptor: %d.\n", ret);
         return ToBinderStatus(AllocationError::BAD_DESCRIPTOR);
     }
@@ -91,6 +98,7 @@ ndk::ScopedAStatus Allocator::allocate(const std::vector<uint8_t>& encodedDescri
 
 ndk::ScopedAStatus Allocator::allocate2(const BufferDescriptorInfo& descriptor, int32_t count,
                                         allocator::AllocationResult* outResult) {
+    *outResult = {};
     if (!mDriver) {
         ALOGE("Failed to allocate. Driver is uninitialized.\n");
         return ToBinderStatus(AllocationError::NO_RESOURCES);
@@ -113,26 +121,28 @@ ndk::ScopedAStatus Allocator::allocate(const struct cros_gralloc_buffer_descript
         return ToBinderStatus(AllocationError::NO_RESOURCES);
     }
 
-    std::vector<native_handle_t*> handles;
-    handles.resize(count, nullptr);
-
+    if (count <= 0) return ToBinderStatus(AllocationError::BAD_DESCRIPTOR);
+    // Bound the reply and the number of descriptors held for a single Binder call.
+    constexpr int32_t kMaxBatchSize = 256;
+    if (count > kMaxBatchSize) return ToBinderStatus(AllocationError::NO_RESOURCES);
+    AllocationResult result{};
+    result.buffers.reserve(count);
     for (int32_t i = 0; i < count; i++) {
-        ndk::ScopedAStatus status = allocateBuffer(descriptor, &outResult->stride, &handles[i]);
-        if (!status.isOk()) {
-            for (int32_t j = 0; j < i; j++) {
-                releaseBufferAndHandle(handles[j]);
-            }
-            return status;
+        native_handle_t* handle = nullptr;
+        int32_t stride;
+        auto status = allocateBuffer(descriptor, &stride, &handle);
+        if (!status.isOk()) return status;
+        if (i && result.stride != stride) {
+            releaseBufferAndHandle(handle);
+            return ToBinderStatus(AllocationError::NO_RESOURCES);
         }
+        result.stride = stride;
+        // makeToAidl takes the FDs. On any later failure result closes them all.
+        result.buffers.emplace_back(::android::makeToAidl(handle));
+        mDriver->release(handle);
+        native_handle_delete(handle);
     }
-
-    outResult->buffers.resize(count);
-    for (int32_t i = 0; i < count; i++) {
-        auto handle = handles[i];
-        outResult->buffers[i] = ::android::dupToAidl(handle);
-        releaseBufferAndHandle(handle);
-    }
-
+    *outResult = std::move(result);
     return ndk::ScopedAStatus::ok();
 }
 
@@ -164,6 +174,10 @@ ndk::ScopedAStatus Allocator::allocateBuffer(const struct cros_gralloc_buffer_de
     }
 
     cros_gralloc_handle_t crosHandle = cros_gralloc_convert_handle(handle);
+    if (!crosHandle || crosHandle->pixel_stride > INT32_MAX) {
+        releaseBufferAndHandle(handle);
+        return ToBinderStatus(AllocationError::NO_RESOURCES);
+    }
     *outStride = static_cast<int32_t>(crosHandle->pixel_stride);
     *outHandle = handle;
 
@@ -172,16 +186,10 @@ ndk::ScopedAStatus Allocator::allocateBuffer(const struct cros_gralloc_buffer_de
 
 ndk::ScopedAStatus Allocator::isSupported(const BufferDescriptorInfo& descriptor,
                             bool* outResult) {
+    *outResult = false;
     if (!mDriver) {
         ALOGE("Failed to allocate. Driver is uninitialized.\n");
         return ToBinderStatus(AllocationError::NO_RESOURCES);
-    }
-
-    for (const auto& option : descriptor.additionalOptions) {
-        if (option.name != STANDARD_METADATA_DATASPACE) {
-            *outResult = false;
-            return ndk::ScopedAStatus::ok();
-        }
     }
 
     struct cros_gralloc_buffer_descriptor crosDescriptor = {};

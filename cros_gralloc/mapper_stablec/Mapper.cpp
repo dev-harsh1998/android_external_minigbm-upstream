@@ -141,15 +141,18 @@ class CrosGrallocMapperV5 final : public vendor::mapper::IMapperV5Impl {
 AIMapper_Error CrosGrallocMapperV5::importBuffer(
         const native_handle_t* _Nonnull bufferHandle,
         buffer_handle_t _Nullable* _Nonnull outBufferHandle) {
+    *outBufferHandle = nullptr;
     REQUIRE_DRIVER()
 
-    if (!bufferHandle || bufferHandle->numFds == 0) {
+    const auto raw = cros_gralloc_convert_handle(bufferHandle);
+    if (!raw || !raw->reserved_region_size) {
         ALOGE("Failed to importBuffer. Bad handle.");
         return AIMAPPER_ERROR_BAD_BUFFER;
     }
 
     native_handle_t* importedBufferHandle = native_handle_clone(bufferHandle);
     if (!importedBufferHandle) {
+        if (errno == EBADF) return AIMAPPER_ERROR_BAD_BUFFER;
         ALOGE("Failed to importBuffer. Handle clone failed: %s.", strerror(errno));
         return AIMAPPER_ERROR_NO_RESOURCES;
     }
@@ -158,7 +161,7 @@ AIMapper_Error CrosGrallocMapperV5::importBuffer(
     if (ret) {
         native_handle_close(importedBufferHandle);
         native_handle_delete(importedBufferHandle);
-        return AIMAPPER_ERROR_NO_RESOURCES;
+        return ret == -EINVAL ? AIMAPPER_ERROR_BAD_BUFFER : AIMAPPER_ERROR_NO_RESOURCES;
     }
 
     *outBufferHandle = importedBufferHandle;
@@ -253,6 +256,7 @@ AIMapper_Error CrosGrallocMapperV5::lock(buffer_handle_t _Nonnull bufferHandle, 
 
 AIMapper_Error CrosGrallocMapperV5::unlock(buffer_handle_t _Nonnull buffer,
                                            int* _Nonnull releaseFence) {
+    *releaseFence = -1;
     VALIDATE_DRIVER_AND_BUFFER_HANDLE(buffer)
     int ret = mDriver->unlock(buffer, releaseFence);
     if (ret) {
@@ -721,6 +725,8 @@ AIMapper_Error CrosGrallocMapperV5::dumpAllBuffers(
 AIMapper_Error CrosGrallocMapperV5::getReservedRegion(buffer_handle_t _Nonnull buffer,
                                                       void* _Nullable* _Nonnull outReservedRegion,
                                                       uint64_t* _Nonnull outReservedSize) {
+    *outReservedRegion = nullptr;
+    *outReservedSize = 0;
     VALIDATE_DRIVER_AND_BUFFER_HANDLE(buffer)
     cros_gralloc_handle_t crosHandle = cros_gralloc_convert_handle(buffer);
     if (!crosHandle) {
@@ -728,25 +734,13 @@ AIMapper_Error CrosGrallocMapperV5::getReservedRegion(buffer_handle_t _Nonnull b
         return AIMAPPER_ERROR_BAD_BUFFER;
     }
 
-    void* reservedRegionAddr = nullptr;
-    uint64_t reservedRegionSize = 0;
-
-    AIMapper_Error error = AIMAPPER_ERROR_NONE;
+    AIMapper_Error error = AIMAPPER_ERROR_BAD_BUFFER;
     mDriver->with_buffer(crosHandle, [&](cros_gralloc_buffer* crosBuffer) {
-        int ret = crosBuffer->get_client_reserved_region(&reservedRegionAddr, &reservedRegionSize);
-        if (ret) {
-            reservedRegionAddr = nullptr;
-            reservedRegionSize = 0;
-            error = AIMAPPER_ERROR_NO_RESOURCES;
+        if (!crosBuffer->get_client_reserved_region(outReservedRegion, outReservedSize)) {
+            error = AIMAPPER_ERROR_NONE;
         }
     });
-
-    if (error != AIMAPPER_ERROR_NONE) {
-        ALOGE("Failed to getReservedRegion. Failed to getReservedRegion.");
-        return AIMAPPER_ERROR_BAD_BUFFER;
-    }
-
-    return AIMAPPER_ERROR_NONE;
+    return error;
 }
 
 extern "C" uint32_t ANDROID_HAL_MAPPER_VERSION = AIMAPPER_VERSION_5;

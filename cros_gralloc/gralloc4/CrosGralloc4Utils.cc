@@ -53,11 +53,16 @@ int convertToDrmFormat(PixelFormat format, uint32_t* outDrmFormat) {
 
 int convertToBufferUsage(uint64_t grallocUsage, uint64_t* outBufferUsage) {
     *outBufferUsage = cros_gralloc_convert_usage(grallocUsage);
-    return 0;
+    return *outBufferUsage == BO_USE_NONE ? -EINVAL : 0;
 }
 
 int convertToCrosDescriptor(const BufferDescriptorInfo& descriptor,
                             struct cros_gralloc_buffer_descriptor* outCrosDescriptor) {
+    if (!descriptor.width || !descriptor.height || descriptor.width > INT32_MAX ||
+        descriptor.height > INT32_MAX ||
+        descriptor.name.size() >= CROS_GRALLOC_BUFFER_METADATA_MAX_NAME_SIZE) {
+        return -EINVAL;
+    }
     outCrosDescriptor->name = descriptor.name;
     outCrosDescriptor->width = descriptor.width;
     outCrosDescriptor->height = descriptor.height;

@@ -12,7 +12,11 @@
 #include <fcntl.h>
 #include <hardware/gralloc.h>
 #include <linux/dma-buf.h>
+#include <linux/magic.h>
+#include <linux/memfd.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
+#include <sys/vfs.h>
 #include <syscall.h>
 #include <xf86drm.h>
 
@@ -66,18 +70,45 @@ int memfd_create_wrapper(const char *name, unsigned int flags)
 
 int memfd_create_reserved_region(const std::string &buffer_name, uint64_t reserved_region_size)
 {
-	const std::string reserved_region_name = buffer_name + " reserved region";
+	const std::string reserved_region_name = buffer_name.substr(0, 220) + " reserved region";
 
-	int reserved_region_fd = memfd_create_wrapper(reserved_region_name.c_str(), FD_CLOEXEC);
+	int reserved_region_fd = memfd_create_wrapper(reserved_region_name.c_str(),
+						     MFD_CLOEXEC | MFD_ALLOW_SEALING);
 	if (reserved_region_fd == -1)
-		return -errno;
+		return errno ? -errno : -EIO;
 
-	if (ftruncate(reserved_region_fd, reserved_region_size)) {
-		ALOGE("Failed to set reserved region size: %s.", strerror(errno));
-		return -errno;
+	if (ftruncate(reserved_region_fd, reserved_region_size) ||
+	    fcntl(reserved_region_fd, F_ADD_SEALS, F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL)) {
+		const int error = errno;
+		close(reserved_region_fd);
+		return -error;
 	}
 
 	return reserved_region_fd;
+}
+
+static bool valid_reserved_region(cros_gralloc_handle_t hnd)
+{
+	if (!hnd->reserved_region_size)
+		return true; // Legacy gralloc0.
+	if (hnd->reserved_region_size < sizeof(cros_gralloc_buffer_metadata))
+		return false;
+
+	const int fd = hnd->fds[hnd->num_planes];
+	struct stat metadata, pixels;
+	struct statfs fs;
+	if (fstatfs(fd, &fs) || fstat(hnd->fds[0], &pixels))
+		return false;
+
+	/* Check the seal before the size: a later truncate would SIGBUS the mapper. */
+	if (fs.f_type != DMA_BUF_MAGIC) {
+		const int seals = fcntl(fd, F_GET_SEALS);
+		if (seals < 0 || !(seals & F_SEAL_SHRINK))
+			return false;
+	}
+	return !fstat(fd, &metadata) && metadata.st_size >= 0 &&
+	       static_cast<uint64_t>(metadata.st_size) >= hnd->reserved_region_size &&
+	       (metadata.st_dev != pixels.st_dev || metadata.st_ino != pixels.st_ino);
 }
 
 std::shared_ptr<cros_gralloc_driver> cros_gralloc_driver::get_instance()
@@ -99,7 +130,7 @@ static struct driver *init_try_node_path(char const *node)
 	int fd;
 	struct driver *drv;
 
-	fd = open(node, O_RDWR, 0);
+	fd = open(node, O_RDWR | O_CLOEXEC, 0);
 
 	if (fd < 0)
 		return NULL;
@@ -201,7 +232,9 @@ bool cros_gralloc_driver::get_resolved_format_and_use_flags(
 	uint64_t resolved_use_flags;
 	struct combination *combo;
 
-	if (!descriptor->use_flags ||
+	if (!descriptor->width || !descriptor->height || !descriptor->use_flags ||
+	    descriptor->client_metadata_size > INT32_MAX - sizeof(cros_gralloc_buffer_metadata) ||
+	    (!descriptor->enable_metadata_fd && descriptor->client_metadata_size) ||
 	    (descriptor->droid_format == HAL_PIXEL_FORMAT_BLOB && descriptor->height != 1) ||
 	    (descriptor->droid_format == HAL_PIXEL_FORMAT_YV12 &&
 	     ((descriptor->width | descriptor->height) & 1)))
@@ -256,9 +289,12 @@ int cros_gralloc_driver::create_reserved_region(const std::string &buffer_name,
 	int ret;
 
 #if ANDROID_API_LEVEL >= 31 && defined(HAS_DMABUF_SYSTEM_HEAP)
-	ret = allocator_.Alloc(kDmabufSystemHeapName, reserved_region_size);
-	if (ret >= 0)
-		return ret;
+	/* Avoid pinning large, client-controlled regions in the DMA heap. */
+	if (reserved_region_size <= 1024 * 1024) {
+		ret = allocator_.Alloc(kDmabufSystemHeapName, reserved_region_size);
+		if (ret >= 0)
+			return ret;
+	}
 #endif
 
 	ret = memfd_create_reserved_region(buffer_name, reserved_region_size);
@@ -266,7 +302,7 @@ int cros_gralloc_driver::create_reserved_region(const std::string &buffer_name,
 		return ret;
 
 	ALOGE("Failed to create_reserved_region.");
-	return -1;
+	return ret;
 }
 
 int32_t cros_gralloc_driver::allocate(const struct cros_gralloc_buffer_descriptor *descriptor,
@@ -281,6 +317,7 @@ int32_t cros_gralloc_driver::allocate(const struct cros_gralloc_buffer_descripto
 	struct bo *bo;
 	struct cros_gralloc_handle *hnd;
 	std::unique_ptr<cros_gralloc_buffer> buffer;
+	*out_handle = nullptr;
 
 	if (!get_resolved_format_and_use_flags(descriptor, &resolved_format, &resolved_use_flags)) {
 		ALOGE("Failed to resolve format and use_flags.");
@@ -290,11 +327,17 @@ int32_t cros_gralloc_driver::allocate(const struct cros_gralloc_buffer_descripto
 	bo = drv_bo_create(drv_.get(), descriptor->width, descriptor->height, resolved_format,
 			   resolved_use_flags);
 	if (!bo) {
+		const int error = errno ? errno : EIO;
 		ALOGE("Failed to create bo.");
-		return -errno;
+		return -error;
 	}
 
 	num_planes = drv_bo_get_num_planes(bo);
+	if (!num_planes || num_planes > DRV_MAX_PLANES || !drv_bo_get_total_size(bo) ||
+	    drv_bo_get_total_size(bo) > UINT64_MAX - INT32_MAX) {
+		drv_bo_destroy(bo);
+		return -EOVERFLOW;
+	}
 	num_fds = num_planes;
 
 	if (descriptor->enable_metadata_fd)
@@ -305,7 +348,13 @@ int32_t cros_gralloc_driver::allocate(const struct cros_gralloc_buffer_descripto
 
 	hnd =
 	    reinterpret_cast<struct cros_gralloc_handle *>(native_handle_create(num_fds, num_ints));
+	if (!hnd) {
+		drv_bo_destroy(bo);
+		return -ENOMEM;
+	}
 
+	/* native_handle_create leaves the entire transport payload uninitialized. */
+	memset(hnd->data, 0, (num_fds + num_ints) * sizeof(int));
 	for (size_t i = 0; i < DRV_MAX_FDS; i++)
 		hnd->fds[i] = -1;
 
@@ -357,7 +406,7 @@ int32_t cros_gralloc_driver::allocate(const struct cros_gralloc_buffer_descripto
 	buffer = cros_gralloc_buffer::create(bo, hnd);
 	if (!buffer) {
 		ALOGE("Failed to allocate: failed to create cros_gralloc_buffer.");
-		ret = -1;
+		ret = -ENOMEM;
 		goto destroy_hnd;
 	}
 
@@ -398,11 +447,25 @@ int32_t cros_gralloc_driver::retain(buffer_handle_t handle)
 		return -EINVAL;
 	}
 
-	if (hnd->reserved_region_size > 0 &&
-	    hnd->reserved_region_size < sizeof(struct cros_gralloc_buffer_metadata)) {
-		ALOGE("Failed to import: invalid reserved region size.");
+	if (!valid_reserved_region(hnd)) {
+		ALOGE("Failed to import: invalid reserved region.");
 		return -EINVAL;
 	}
+
+	cros_gralloc_buffer_descriptor descriptor{};
+	descriptor.width = hnd->width;
+	descriptor.height = hnd->height;
+	descriptor.droid_usage = hnd->usage;
+	descriptor.droid_format = hnd->droid_format;
+	descriptor.drm_format = cros_gralloc_convert_format(hnd->droid_format);
+	descriptor.use_flags = cros_gralloc_convert_usage(hnd->usage);
+	uint32_t format;
+	uint64_t use_flags;
+	if (!get_resolved_format_and_use_flags(&descriptor, &format, &use_flags) ||
+	    format != hnd->format || use_flags != hnd->use_flags ||
+	    drv_num_planes_from_modifier(drv_.get(), format, hnd->format_modifier) !=
+		hnd->num_planes)
+		return -EINVAL;
 
 	auto buffer_it = buffers_.find(hnd);
 	if (buffer_it != buffers_.end()) {
@@ -410,8 +473,6 @@ int32_t cros_gralloc_driver::retain(buffer_handle_t handle)
 		return -EINVAL;
 	}
 
-	if (hnd->reserved_region_size >= hnd->total_size)
-		return -EINVAL;
 	uint32_t plane_sizes[DRV_MAX_PLANES];
 	memcpy(plane_sizes, hnd->sizes, sizeof(plane_sizes));
 	struct drv_import_fd_data data = {
@@ -431,13 +492,13 @@ int32_t cros_gralloc_driver::retain(buffer_handle_t handle)
 
 	struct bo *bo = drv_bo_import(drv_.get(), &data);
 	if (!bo)
-		return -EFAULT;
+		return errno == ENOMEM || errno == EMFILE || errno == ENFILE ? -ENOMEM : -EINVAL;
 
 	auto scoped_buffer = cros_gralloc_buffer::create(bo, hnd);
 	if (!scoped_buffer) {
 		ALOGE("Failed to import: failed to create cros_gralloc_buffer.");
 		drv_bo_destroy(bo);
-		return -1;
+		return -ENOMEM;
 	}
 
 	buffers_.emplace(hnd, std::move(scoped_buffer));
