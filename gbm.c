@@ -5,6 +5,7 @@
  */
 
 #include <assert.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -44,7 +45,10 @@ PUBLIC int gbm_device_is_format_supported(struct gbm_device *gbm, uint32_t forma
 PUBLIC int gbm_device_get_format_modifier_plane_count(struct gbm_device *gbm, uint32_t format,
 						      uint64_t modifier)
 {
-	return 0;
+	if (!gbm || !drv_get_modifier_combination(gbm->drv, format, &modifier, 1))
+		return -1;
+	size_t planes = drv_num_planes_from_modifier(gbm->drv, format, modifier);
+	return planes && planes <= GBM_MAX_PLANES ? (int)planes : -1;
 }
 
 PUBLIC struct gbm_device *gbm_create_device(int fd)
@@ -331,7 +335,13 @@ PUBLIC uint32_t gbm_bo_get_format(struct gbm_bo *bo)
 
 PUBLIC uint32_t gbm_bo_get_bpp(struct gbm_bo *bo)
 {
-	return drv_bytes_per_pixel_from_format(drv_bo_get_format(bo->bo), 0);
+	/* GBM reports bits per packed pixel. A YUV plane's sample size is not a BPP. */
+	uint32_t format = drv_bo_get_format(bo->bo);
+	if (drv_num_planes_from_format(format) != 1 || format == DRM_FORMAT_AYUV ||
+	    format == DRM_FORMAT_UYVY || format == DRM_FORMAT_VYUY || format == DRM_FORMAT_YUYV ||
+	    format == DRM_FORMAT_YVYU)
+		return 0;
+	return 8 * drv_bytes_per_pixel_from_format(format, 0);
 }
 
 PUBLIC uint64_t gbm_bo_get_modifier(struct gbm_bo *bo)
@@ -359,23 +369,37 @@ PUBLIC int gbm_bo_get_plane_count(struct gbm_bo *bo)
 	return drv_bo_get_num_planes(bo->bo);
 }
 
+static bool gbm_valid_plane(struct gbm_bo *bo, size_t plane)
+{
+	if (bo && plane < drv_bo_get_num_planes(bo->bo) && plane < DRV_MAX_PLANES)
+		return true;
+	errno = EINVAL;
+	return false;
+}
+
 PUBLIC union gbm_bo_handle gbm_bo_get_handle_for_plane(struct gbm_bo *bo, int plane)
 {
+	if (!gbm_valid_plane(bo, plane))
+		return (union gbm_bo_handle){ .s64 = -1 };
 	return (union gbm_bo_handle)drv_bo_get_plane_handle(bo->bo, (size_t)plane).u64;
 }
 
 PUBLIC int gbm_bo_get_fd_for_plane(struct gbm_bo *bo, int plane)
 {
-	return drv_bo_get_plane_fd(bo->bo, plane);
+	return gbm_bo_get_plane_fd(bo, plane);
 }
 
 PUBLIC uint32_t gbm_bo_get_offset(struct gbm_bo *bo, int plane)
 {
+	if (!gbm_valid_plane(bo, plane))
+		return 0;
 	return drv_bo_get_plane_offset(bo->bo, (size_t)plane);
 }
 
 PUBLIC uint32_t gbm_bo_get_stride_for_plane(struct gbm_bo *bo, int plane)
 {
+	if (!gbm_valid_plane(bo, plane))
+		return 0;
 	return drv_bo_get_plane_stride(bo->bo, (size_t)plane);
 }
 
@@ -430,12 +454,21 @@ PUBLIC char *gbm_format_get_name(uint32_t gbm_format, struct gbm_format_name_des
  */
 PUBLIC uint32_t gbm_bo_get_plane_size(struct gbm_bo *bo, size_t plane)
 {
+	if (!gbm_valid_plane(bo, plane))
+		return 0;
 	return drv_bo_get_plane_size(bo->bo, plane);
 }
 
 PUBLIC int gbm_bo_get_plane_fd(struct gbm_bo *bo, size_t plane)
 {
-	return drv_bo_get_plane_fd(bo->bo, plane);
+	if (!gbm_valid_plane(bo, plane))
+		return -1;
+	int fd = drv_bo_get_plane_fd(bo->bo, plane);
+	if (fd < 0) {
+		errno = -fd;
+		return -1;
+	}
+	return fd;
 }
 
 PUBLIC void *gbm_bo_map2(struct gbm_bo *bo, uint32_t x, uint32_t y, uint32_t width, uint32_t height,
@@ -447,8 +480,7 @@ PUBLIC void *gbm_bo_map2(struct gbm_bo *bo, uint32_t x, uint32_t y, uint32_t wid
 	struct rectangle rect = { .x = x, .y = y, .width = width, .height = height };
 	if (map_data)
 		*map_data = NULL;
-	if (!bo || width == 0 || height == 0 || !stride || !map_data || plane < 0 ||
-	    (size_t)plane >= drv_num_planes_from_format(drv_bo_get_format(bo->bo)))
+	if (!stride || !map_data || !gbm_valid_plane(bo, plane))
 		return MAP_FAILED;
 
 	map_flags = (transfer_flags & GBM_BO_TRANSFER_READ) ? BO_MAP_READ : BO_MAP_NONE;

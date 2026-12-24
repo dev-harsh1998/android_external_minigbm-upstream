@@ -219,6 +219,21 @@ size_t drv_num_planes_from_modifier(struct driver *drv, uint32_t format, uint64_
 	return planes;
 }
 
+bool drv_plane_rect_valid(const struct bo *bo, const struct rectangle *rect, size_t plane)
+{
+	const struct planar_layout *layout = layout_from_format(bo->meta.format);
+	if (!rect || !rect->width || !rect->height || !layout ||
+	    plane >= bo->meta.num_planes || plane >= layout->num_planes)
+		return false;
+
+	/* Map coordinates are in samples of the requested plane. Alignment padding
+	 * at the end of a row or plane must not extend the visible image. */
+	uint32_t width = DIV_ROUND_UP(bo->meta.width, layout->horizontal_subsampling[plane]);
+	uint32_t height = DIV_ROUND_UP(bo->meta.height, layout->vertical_subsampling[plane]);
+	return rect->x < width && rect->width <= width - rect->x &&
+	       rect->y < height && rect->height <= height - rect->y;
+}
+
 uint32_t drv_height_from_format(uint32_t format, uint32_t height, size_t plane)
 {
 	const struct planar_layout *layout = layout_from_format(format);

@@ -314,6 +314,20 @@ struct combination *drv_get_combination(struct driver *drv, uint32_t format, uin
 	return best;
 }
 
+struct combination *drv_get_modifier_combination(struct driver *drv, uint32_t format,
+						 const uint64_t *modifiers, uint32_t count)
+{
+	struct combination *best = NULL;
+	for (uint32_t i = 0; i < drv_array_size(drv->combos); i++) {
+		struct combination *candidate = drv_array_at_idx(drv->combos, i);
+		if (candidate->format == format &&
+		    drv_has_modifier(modifiers, count, candidate->metadata.modifier) &&
+		    (!best || candidate->metadata.priority > best->metadata.priority))
+			best = candidate;
+	}
+	return best;
+}
+
 struct bo *drv_bo_new(struct driver *drv, uint32_t width, uint32_t height, uint32_t format,
 		      uint64_t use_flags, bool is_test_buffer)
 {
@@ -665,9 +679,7 @@ void *drv_bo_map(struct bo *bo, const struct rectangle *rect, uint32_t map_flags
 	if (!map_data)
 		return MAP_FAILED;
 	*map_data = NULL;
-	if (!rect || !rect->width || !rect->height || rect->x > bo->meta.width ||
-	    rect->width > bo->meta.width - rect->x || rect->y > bo->meta.height ||
-	    rect->height > bo->meta.height - rect->y || plane >= bo->meta.num_planes ||
+	if (!drv_plane_rect_valid(bo, rect, plane) ||
 	    !(BO_MAP_READ_WRITE & map_flags) || (bo->meta.use_flags & BO_USE_PROTECTED) ||
 	    bo->is_test_buffer)
 		return MAP_FAILED;

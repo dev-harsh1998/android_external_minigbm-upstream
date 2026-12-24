@@ -315,6 +315,16 @@ static void gbmImports() {
     auto* gbm = gbm_create_device(-1);
     assert(gbm);
     const int fd = gbm_device_get_fd(gbm);
+    auto planes = [&](uint32_t format, uint64_t modifier) {
+        return gbm_device_get_format_modifier_plane_count(gbm, format, modifier);
+    };
+    assert(planes(DRM_FORMAT_P010, DRM_FORMAT_MOD_LINEAR) == 2);
+    assert(planes(DRM_FORMAT_P010, DRM_FORMAT_MOD_QCOM_COMPRESSED) == -1);
+    assert(planes(DRM_FORMAT_NV12, DRM_FORMAT_MOD_QCOM_COMPRESSED) == -1);
+    assert(planes(DRM_FORMAT_ABGR8888, DRM_FORMAT_MOD_QCOM_COMPRESSED) == 1);
+    auto* rgb = gbm_bo_create(gbm, 64, 64, DRM_FORMAT_ABGR8888, GBM_BO_USE_LINEAR);
+    assert(rgb && gbm_bo_get_bpp(rgb) == 32);
+    gbm_bo_destroy(rgb);
     gbm_import_fd_modifier_data d{};
     d.width = 640;
     d.height = 384;
@@ -338,6 +348,19 @@ static void gbmImports() {
     ++d.strides[1];
     auto* buffer = import();
     assert(buffer && live);
+    assert(gbm_bo_get_plane_count(buffer) == 2);
+    assert(gbm_bo_get_bpp(buffer) == 0);
+    for (int p : {-1, 2, INT32_MAX}) {
+        assert(gbm_bo_get_plane_size(buffer, p) == 0 && errno == EINVAL);
+        assert(gbm_bo_get_offset(buffer, p) == 0 && errno == EINVAL);
+        assert(gbm_bo_get_stride_for_plane(buffer, p) == 0 && errno == EINVAL);
+        assert(gbm_bo_get_handle_for_plane(buffer, p).s32 == -1 && errno == EINVAL);
+        assert(gbm_bo_get_fd_for_plane(buffer, p) == -1 && errno == EINVAL);
+        assert(gbm_bo_get_plane_fd(buffer, p) == -1 && errno == EINVAL);
+    }
+    failExport = true;
+    assert(gbm_bo_get_fd(buffer) == -1 && errno == EMFILE);
+    failExport = false;
     uint32_t stride;
     void* map;
     assert(gbm_bo_map2(buffer, 319, 191, 2, 1, GBM_BO_TRANSFER_WRITE, &stride, &map, 1) ==
@@ -351,9 +374,23 @@ static void gbmImports() {
     assert(pread(fd, &value, 1, end - 1) == 1 && value == 42);
     gbm_bo_destroy(buffer);
     assert(!live);
+    // The pitch and total allocation have room for more samples than the odd crop.
+    d.width = 637;
+    d.height = 381;
+    buffer = import();
+    assert(buffer);
+    assert(gbm_bo_map2(buffer, 319, 190, 1, 1, GBM_BO_TRANSFER_WRITE, &stride, &map, 1) ==
+           MAP_FAILED && !map);
+    assert(gbm_bo_map2(buffer, 318, 191, 1, 1, GBM_BO_TRANSFER_WRITE, &stride, &map, 1) ==
+           MAP_FAILED && !map);
+    assert(gbm_bo_map2(buffer, 318, 190, 1, 1, GBM_BO_TRANSFER_WRITE, &stride, &map, 1) !=
+           MAP_FAILED && map);
+    gbm_bo_unmap(buffer, map);
+    gbm_bo_destroy(buffer);
+    assert(!live);
     gbm_device_destroy(gbm);
     close(fd);
-    puts("PASS: linear GBM import bounds, nonzero plane prefix and last P010 chroma sample");
+    puts("PASS: GBM plane indices, export errors, import bounds and padded P010 chroma edges");
 }
 
 static void freeHandle(cros_gralloc_driver& drv, const native_handle_t* handle) {

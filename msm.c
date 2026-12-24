@@ -405,20 +405,9 @@ static int msm_bo_flush(struct bo *bo, struct mapping *mapping)
 static int msm_compute_metadata(struct bo *bo, uint32_t width, uint32_t height, uint32_t format,
 				uint64_t flags, const uint64_t *modifiers, uint32_t count)
 {
-	struct combination *combo;
-	if (!count) {
-		combo = drv_get_combination(bo->drv, format, flags);
-	} else {
-		/* Only pick modifiers actually registered for this format and device. */
-		combo = NULL;
-		for (uint32_t i = 0; i < drv_array_size(bo->drv->combos); i++) {
-			struct combination *candidate = drv_array_at_idx(bo->drv->combos, i);
-			if (candidate->format == format &&
-			    drv_has_modifier(modifiers, count, candidate->metadata.modifier) &&
-			    (!combo || candidate->metadata.priority > combo->metadata.priority))
-				combo = candidate;
-		}
-	}
+	struct combination *combo = count
+	    ? drv_get_modifier_combination(bo->drv, format, modifiers, count)
+	    : drv_get_combination(bo->drv, format, flags);
 	if (!combo)
 		return -EINVAL;
 

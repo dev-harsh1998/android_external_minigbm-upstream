@@ -193,6 +193,8 @@ int drv_get_fd(struct driver *drv);
 const char *drv_get_name(struct driver *drv);
 
 struct combination *drv_get_combination(struct driver *drv, uint32_t format, uint64_t use_flags);
+struct combination *drv_get_modifier_combination(struct driver *drv, uint32_t format,
+						 const uint64_t *modifiers, uint32_t count);
 
 bool drv_is_size_supported(struct driver *drv, uint32_t width, uint32_t height, uint32_t format,
 			   uint64_t use_flags);
