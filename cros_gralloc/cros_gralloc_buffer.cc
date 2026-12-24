@@ -7,6 +7,7 @@
 #include "cros_gralloc_buffer.h"
 
 #include <assert.h>
+#include <sched.h>
 #include <sys/mman.h>
 
 #include <cutils/native_handle.h>
@@ -21,6 +22,40 @@ using aidl::android::hardware::graphics::common::BlendMode;
 using aidl::android::hardware::graphics::common::Cta861_3;
 using aidl::android::hardware::graphics::common::Dataspace;
 using aidl::android::hardware::graphics::common::Smpte2086;
+
+namespace {
+/* The driver mutex is process-local. Serialize composite HDR fields across
+ * processes too, but never wait indefinitely on a client that died or tampered
+ * with the shared page. Dataspace and blend mode are independent atomic words.
+ */
+class HdrGuard
+{
+      public:
+	explicit HdrGuard(const cros_gralloc_buffer_metadata *metadata)
+	{
+		for (int i = 0; i < 64; ++i) {
+			uint32_t expected = 0;
+			if (__atomic_compare_exchange_n(&metadata->hdr_lock, &expected, 1, false,
+							__ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+				lock_ = &metadata->hdr_lock;
+				break;
+			}
+			sched_yield();
+		}
+	}
+	HdrGuard(const HdrGuard &) = delete;
+	HdrGuard &operator=(const HdrGuard &) = delete;
+	explicit operator bool() const { return lock_ != nullptr; }
+	~HdrGuard()
+	{
+		if (lock_)
+			__atomic_store_n(lock_, 0, __ATOMIC_RELEASE);
+	}
+
+      private:
+	uint32_t *lock_ = nullptr;
+};
+} // namespace
 #endif // HAS_NO_AIDL_METADATA
 
 /*static*/
@@ -199,7 +234,9 @@ int32_t cros_gralloc_buffer::get_blend_mode(std::optional<BlendMode> *blend_mode
 		return ret;
 	}
 
-	*blend_mode = metadata->blend_mode;
+	BlendMode value;
+	__atomic_load(&metadata->blend_mode, &value, __ATOMIC_ACQUIRE);
+	*blend_mode = value;
 	return 0;
 }
 
@@ -213,7 +250,7 @@ int32_t cros_gralloc_buffer::set_blend_mode(BlendMode blend_mode)
 		return ret;
 	}
 
-	metadata->blend_mode = blend_mode;
+	__atomic_store(&metadata->blend_mode, &blend_mode, __ATOMIC_RELEASE);
 	return 0;
 }
 
@@ -227,7 +264,9 @@ int32_t cros_gralloc_buffer::get_dataspace(std::optional<Dataspace> *dataspace) 
 		return ret;
 	}
 
-	*dataspace = metadata->dataspace;
+	Dataspace value;
+	__atomic_load(&metadata->dataspace, &value, __ATOMIC_ACQUIRE);
+	*dataspace = value;
 	return 0;
 }
 
@@ -241,7 +280,7 @@ int32_t cros_gralloc_buffer::set_dataspace(Dataspace dataspace)
 		return ret;
 	}
 
-	metadata->dataspace = dataspace;
+	__atomic_store(&metadata->dataspace, &dataspace, __ATOMIC_RELEASE);
 	return 0;
 }
 
@@ -255,6 +294,9 @@ int32_t cros_gralloc_buffer::get_cta861_3(std::optional<Cta861_3> *cta) const
 		return ret;
 	}
 
+	HdrGuard guard(metadata);
+	if (!guard)
+		return -EAGAIN;
 	*cta = metadata->cta861_3.to_std_optional();
 	return 0;
 }
@@ -269,6 +311,9 @@ int32_t cros_gralloc_buffer::set_cta861_3(std::optional<Cta861_3> cta)
 		return ret;
 	}
 
+	HdrGuard guard(metadata);
+	if (!guard)
+		return -EAGAIN;
 	metadata->cta861_3 = cta;
 	return 0;
 }
@@ -283,6 +328,9 @@ int32_t cros_gralloc_buffer::get_smpte2086(std::optional<Smpte2086> *smpte) cons
 		return ret;
 	}
 
+	HdrGuard guard(metadata);
+	if (!guard)
+		return -EAGAIN;
 	*smpte = metadata->smpte2086.to_std_optional();
 	return 0;
 }
@@ -293,10 +341,13 @@ int32_t cros_gralloc_buffer::set_smpte2086(std::optional<Smpte2086> smpte)
 
 	int ret = get_metadata(&metadata);
 	if (ret) {
-		ALOGE("Failed to set_smpte20986: failed to get metadata.");
+		ALOGE("Failed to set_smpte2086: failed to get metadata.");
 		return ret;
 	}
 
+	HdrGuard guard(metadata);
+	if (!guard)
+		return -EAGAIN;
 	metadata->smpte2086 = smpte;
 	return 0;
 }
@@ -311,11 +362,18 @@ int32_t cros_gralloc_buffer::get_smpte2094_50(std::optional<std::vector<uint8_t>
 		return ret;
 	}
 
-	if (metadata->smpte2094_50_size <= 0) {
+	HdrGuard guard(metadata);
+	if (!guard)
+		return -EAGAIN;
+	/* Sample once: the mapping is writable even by clients ignoring hdr_lock. */
+	const int32_t size = __atomic_load_n(&metadata->smpte2094_50_size, __ATOMIC_RELAXED);
+	if (size < 0 || size > cros_gralloc_buffer_metadata::MAX_SMPTE2094_50_SIZE)
+		return -EINVAL;
+	if (!size) {
 		smpte->reset();
 	} else {
 		smpte->emplace(metadata->smpte2094_50.begin(),
-			       metadata->smpte2094_50.begin() + metadata->smpte2094_50_size);
+			       metadata->smpte2094_50.begin() + size);
 	}
 	return 0;
 }
@@ -330,19 +388,14 @@ int32_t cros_gralloc_buffer::set_smpte2094_50(const std::optional<std::vector<ui
 		return ret;
 	}
 
-	if (!smpte.has_value()) {
-		metadata->smpte2094_50_size = 0;
-		return 0;
-	}
-
-	if (smpte->size() > cros_gralloc_buffer_metadata::MAX_SMPTE2094_50_SIZE) {
-		ALOGE("Failed to set_smpte2094_50: metadata payload is too large: %zu",
-		      smpte->size());
-		return -1;
-	}
-
-	metadata->smpte2094_50_size = smpte->size();
-	std::copy(smpte->begin(), smpte->end(), metadata->smpte2094_50.begin());
+	if (smpte && smpte->size() > metadata->smpte2094_50.size())
+		return -EINVAL;
+	HdrGuard guard(metadata);
+	if (!guard)
+		return -EAGAIN;
+	if (smpte)
+		std::copy(smpte->begin(), smpte->end(), metadata->smpte2094_50.begin());
+	__atomic_store_n(&metadata->smpte2094_50_size, smpte ? smpte->size() : 0, __ATOMIC_RELAXED);
 	return 0;
 }
 #endif // HAS_NO_AIDL_METADATA

@@ -7,6 +7,7 @@
 #ifndef CROSGRALLOC4METADATA_H
 #define CROSGRALLOC4METADATA_H
 
+#include <array>
 #include <optional>
 #include <type_traits>
 
@@ -36,11 +37,11 @@ template <typename T> struct cros_buffer_optional {
 
 	std::optional<T> to_std_optional() const
 	{
-		return occupancy == state::VACANT ? std::nullopt : std::make_optional(value);
+		return occupancy == state::OCCUPIED ? std::make_optional(value) : std::nullopt;
 	}
 
 	state occupancy = state::VACANT;
-	T value;
+	T value{};
 };
 
 /*
@@ -50,7 +51,7 @@ template <typename T> struct cros_buffer_optional {
  * Any metadata that is mutable must be stored in this shared memory region as
  * cros_gralloc_handle-s can not be tracked and updated across processes.
  */
-struct cros_gralloc_buffer_metadata {
+struct alignas(8) cros_gralloc_buffer_metadata {
 	/*
 	 * Name is stored in the shared memory metadata to simplify cros_gralloc_handle
 	 * creation. This allows us to keep handles small while avoiding variable sized
@@ -67,10 +68,13 @@ struct cros_gralloc_buffer_metadata {
 	static constexpr auto MAX_SMPTE2094_50_SIZE = 1028 * 10;
 	// 10 KB ought to be enough
 	std::array<uint8_t, MAX_SMPTE2094_50_SIZE> smpte2094_50;
+	/* Fixed-size across 32/64-bit clients. Never place a libc mutex in this ABI. */
+	mutable uint32_t hdr_lock = 0;
 #endif // HAS_NO_AIDL_METADATA
 };
 
 static_assert(std::is_standard_layout_v<cros_gralloc_buffer_metadata>);
 static_assert(std::is_trivially_copyable_v<cros_gralloc_buffer_metadata>);
+static_assert(__atomic_always_lock_free(sizeof(uint32_t), nullptr));
 
 #endif
