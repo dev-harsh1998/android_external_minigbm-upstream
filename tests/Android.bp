@@ -5,7 +5,11 @@ package {
 // Run explicitly on a device using the native MSM allocator and mapper.
 cc_test {
     name: "minigbm_upstream_msm_test",
-    defaults: ["android.hardware.graphics.common-ndk_static"],
+    // Use the same AIDL client as libui and EGL. The installed service is V3.
+    defaults: [
+        "android.hardware.graphics.allocator-ndk_shared",
+        "android.hardware.graphics.common-ndk_shared",
+    ],
     srcs: ["msm_android.cpp"],
     cpp_std: "c++20",
     cflags: ["-Wall", "-Werror"],
@@ -15,16 +19,18 @@ cc_test {
         "libimapper_stablec",
     ],
     shared_libs: [
+        "android.hardware.common-V2-ndk",
+        "libEGL",
+        "libGLESv2",
         "libbase",
         "libbinder_ndk",
         "libcutils",
         "libdl",
         "liblog",
+        "libnativewindow",
         "libsync",
+        "libui",
+        "libutils",
     ],
-    static_libs: [
-        "android.hardware.common-V2-ndk",
-        "android.hardware.graphics.allocator-V3-ndk",
-        "libaidlcommonsupport",
-    ],
+    static_libs: ["libaidlcommonsupport"],
 }

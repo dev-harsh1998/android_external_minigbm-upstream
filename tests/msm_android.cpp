@@ -2,16 +2,26 @@
  * Use of this source code is governed by a BSD-style license that can be
  * found in the LICENSE file.
  */
+#define EGL_EGLEXT_PROTOTYPES 1
+#define GL_GLEXT_PROTOTYPES 1
+#include <EGL/egl.h>
+#include <EGL/eglext.h>
+#include <GLES2/gl2.h>
+#include <GLES2/gl2ext.h>
 #include <aidl/android/hardware/graphics/allocator/AllocationError.h>
 #include <aidl/android/hardware/graphics/allocator/IAllocator.h>
 #include <aidlcommonsupport/NativeHandle.h>
+#include <android-base/scopeguard.h>
 #include <android/binder_manager.h>
+#include <android/hardware_buffer.h>
 #include <android/hardware/graphics/mapper/IMapper.h>
 #include <android/hardware/graphics/mapper/utils/IMapperMetadataTypes.h>
 #include <dlfcn.h>
 #include <drm_fourcc.h>
 #include <fcntl.h>
 #include <gtest/gtest.h>
+#include <string.h>
+#include <ui/GraphicBufferMapper.h>
 #include <unistd.h>
 
 namespace {
@@ -44,11 +54,16 @@ class MsmMapper : public testing::Test {
 
     static void SetUpTestSuite() {
         const std::string name = std::string(IAllocator::descriptor) + "/default";
+        ASSERT_TRUE(AServiceManager_isDeclared(name.c_str()));
         allocator = IAllocator::fromBinder(ndk::SpAIBinder(AServiceManager_checkService(name.c_str())));
         ASSERT_NE(allocator, nullptr);
+        int32_t version = 0;
+        ASSERT_TRUE(allocator->getInterfaceVersion(&version).isOk());
+        ASSERT_GE(version, 3);
         std::string suffix;
         ASSERT_TRUE(allocator->getIMapperLibrarySuffix(&suffix).isOk());
         ASSERT_EQ(suffix, "minigbm_upstream");
+        ASSERT_TRUE(AServiceManager_isDeclared("mapper/minigbm_upstream"));
         void* so = AServiceManager_openDeclaredPassthroughHal("mapper", suffix.c_str(), RTLD_NOW);
         ASSERT_NE(so, nullptr);
         auto load = reinterpret_cast<decltype(&AIMapper_loadIMapper)>(
@@ -56,6 +71,8 @@ class MsmMapper : public testing::Test {
         ASSERT_NE(load, nullptr);
         ASSERT_EQ(load(&mapper), AIMAPPER_ERROR_NONE);
         ASSERT_NE(mapper, nullptr);
+        ASSERT_EQ(android::GraphicBufferMapper::get().getMapperVersion(),
+                  android::GraphicBufferMapper::GRALLOC_5);
     }
 
     void allocateAndImport() {
@@ -243,5 +260,99 @@ TEST_F(MsmMapper, CachedBlobOverlappingLocks) {
         ASSERT_EQ(mapper->v5.unlock(first, &fence), AIMAPPER_ERROR_NONE);
         ASSERT_EQ(fence, -1);
     }
+}
+
+// Use the framework's allocator and the same usage bits as a non-protected
+// SurfaceFlinger screenshot. A CPU lock before the clear would hide the bug.
+static void gpuFirstWrite(EGLDisplay display, uint32_t width, uint32_t height) {
+    using android::base::make_scope_guard;
+    AHardwareBuffer_Desc desc{};
+    desc.width = width;
+    desc.height = height;
+    desc.layers = 1;
+    desc.format = AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM;
+    desc.usage = AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN | AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN |
+            AHARDWAREBUFFER_USAGE_GPU_COLOR_OUTPUT | AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE |
+            AHARDWAREBUFFER_USAGE_COMPOSER_OVERLAY;
+    AHardwareBuffer* buffer = nullptr;
+    ASSERT_EQ(AHardwareBuffer_allocate(&desc, &buffer), 0);
+    auto release = make_scope_guard([&] { AHardwareBuffer_release(buffer); });
+    AHardwareBuffer_describe(buffer, &desc);
+    ASSERT_GE(desc.stride, width);
+    EGLClientBuffer client = eglGetNativeClientBufferANDROID(buffer);
+    ASSERT_NE(client, nullptr);
+    EGLImageKHR image = eglCreateImageKHR(display, EGL_NO_CONTEXT, EGL_NATIVE_BUFFER_ANDROID,
+                                          client, nullptr);
+    ASSERT_NE(image, EGL_NO_IMAGE_KHR) << eglGetError();
+    auto destroy = make_scope_guard([&] { eglDestroyImageKHR(display, image); });
+
+    GLuint target = 0, fbo = 0;
+    glGenRenderbuffers(1, &target);
+    glGenFramebuffers(1, &fbo);
+    auto cleanup = make_scope_guard([&] {
+        glDeleteFramebuffers(1, &fbo);
+        glDeleteRenderbuffers(1, &target);
+    });
+    glBindRenderbuffer(GL_RENDERBUFFER, target);
+    glEGLImageTargetRenderbufferStorageOES(GL_RENDERBUFFER, image);
+    glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+    glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, target);
+    ASSERT_EQ(glCheckFramebufferStatus(GL_FRAMEBUFFER), GL_FRAMEBUFFER_COMPLETE);
+    glClearColor(1, 1, 1, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glFinish();
+    ASSERT_EQ(glGetError(), GL_NO_ERROR);
+
+    void* data = nullptr;
+    ASSERT_EQ(AHardwareBuffer_lock(buffer, AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN, -1, nullptr,
+                                   &data), 0);
+    auto unlock = make_scope_guard([&] { EXPECT_EQ(AHardwareBuffer_unlock(buffer, nullptr), 0); });
+    ASSERT_NE(data, nullptr);
+    const auto* pixels = static_cast<const uint32_t*>(data);
+    size_t mismatches = 0;
+    for (uint32_t y = 0; y < height; ++y) {
+        for (uint32_t x = 0; x < width; ++x) {
+            mismatches += pixels[y * desc.stride + x] != UINT32_MAX;
+        }
+    }
+    EXPECT_EQ(mismatches, 0u) << width << "x" << height << " first GPU fill";
+}
+
+TEST_F(MsmMapper, FirstGpuWriteToCachedScreenshot) {
+    using android::base::make_scope_guard;
+    EGLDisplay display = eglGetDisplay(EGL_DEFAULT_DISPLAY);
+    ASSERT_NE(display, EGL_NO_DISPLAY);
+    ASSERT_TRUE(eglInitialize(display, nullptr, nullptr)) << eglGetError();
+    auto terminate = make_scope_guard([&] { eglTerminate(display); });
+    const EGLint attrs[] = {EGL_SURFACE_TYPE, EGL_PBUFFER_BIT, EGL_RENDERABLE_TYPE,
+                            EGL_OPENGL_ES2_BIT, EGL_NONE};
+    EGLConfig config;
+    EGLint count;
+    ASSERT_TRUE(eglChooseConfig(display, attrs, &config, 1, &count));
+    ASSERT_EQ(count, 1);
+    const EGLint size[] = {EGL_WIDTH, 1, EGL_HEIGHT, 1, EGL_NONE};
+    EGLSurface surface = eglCreatePbufferSurface(display, config, size);
+    ASSERT_NE(surface, EGL_NO_SURFACE);
+    auto destroySurface = make_scope_guard([&] { eglDestroySurface(display, surface); });
+    const EGLint version[] = {EGL_CONTEXT_CLIENT_VERSION, 2, EGL_NONE};
+    EGLContext context = eglCreateContext(display, config, EGL_NO_CONTEXT, version);
+    ASSERT_NE(context, EGL_NO_CONTEXT);
+    auto destroyContext = make_scope_guard([&] {
+        eglMakeCurrent(display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+        eglDestroyContext(display, context);
+    });
+    ASSERT_TRUE(eglMakeCurrent(display, surface, surface, context));
+    const char* renderer = reinterpret_cast<const char*>(glGetString(GL_RENDERER));
+    ASSERT_NE(renderer, nullptr);
+    RecordProperty("renderer", renderer);
+    ASSERT_EQ(strstr(renderer, "llvmpipe"), nullptr);
+    ASSERT_EQ(strstr(renderer, "softpipe"), nullptr);
+    ASSERT_EQ(strstr(renderer, "SwiftShader"), nullptr);
+    for (int i = 0; i < 8; ++i) {
+        SCOPED_TRACE(i);
+        ASSERT_NO_FATAL_FAILURE(gpuFirstWrite(display, 256, 256));
+    }
+    ASSERT_NO_FATAL_FAILURE(gpuFirstWrite(display, 2560, 1600));
 }
 }  // namespace
