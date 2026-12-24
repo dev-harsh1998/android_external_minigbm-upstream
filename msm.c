@@ -91,22 +91,28 @@ static unsigned get_pitch_alignment(struct bo *bo)
 	}
 }
 
+static uint32_t msm_get_max_texture_2d_size(struct driver *drv)
+{
+	return MAX_TEXTURE_2D_SIZE;
+}
+
+static bool msm_dimensions_valid(const struct bo *bo)
+{
+	uint32_t width = bo->meta.width, height = bo->meta.height;
+	/* Android BLOB buffers are byte arrays; the aligned stride must fit in int32_t. */
+	if (bo->meta.format == DRM_FORMAT_R8 && height == 1)
+		return width && width <= (INT32_MAX & ~(DEFAULT_ALIGNMENT - 1));
+	return width && height && width <= MAX_TEXTURE_2D_SIZE && height <= MAX_TEXTURE_2D_SIZE;
+}
+
 static int msm_calculate_layout(struct bo *bo)
 {
 	uint32_t width, height;
 
 	width = bo->meta.width;
 	height = bo->meta.height;
-	if (!width || !height || width > INT32_MAX || height > INT32_MAX)
+	if (!msm_dimensions_valid(bo))
 		return -EINVAL;
-
-	if (width > MAX_TEXTURE_2D_SIZE || height > MAX_TEXTURE_2D_SIZE) {
-		const bool is_blob = bo->meta.format == DRM_FORMAT_R8 && height == 1;
-		const uint32_t max_blob_size = UINT32_MAX & ~(DEFAULT_ALIGNMENT - 1);
-
-		if (!is_blob || width > max_blob_size)
-			return -EINVAL;
-	}
 
 	/* NV12 format requires extra padding with platform
 	 * specific alignments for venus driver
@@ -444,6 +450,8 @@ static int msm_create_from_metadata(struct bo *bo)
 
 static int msm_bo_import(struct bo *bo, struct drv_import_fd_data *data)
 {
+	if (!msm_dimensions_valid(bo))
+		return -EINVAL;
 	if (data->plane_sizes) {
 		struct bo expected = *bo;
 		struct stat st;
@@ -487,11 +495,6 @@ static void *msm_bo_map(struct bo *bo, struct vma *vma, uint32_t map_flags)
 
 	return mmap(0, bo->meta.total_size, drv_get_prot(map_flags), MAP_SHARED, bo->drv->fd,
 		    req.offset);
-}
-
-static uint32_t msm_get_max_texture_2d_size(struct driver *drv)
-{
-	return MAX_TEXTURE_2D_SIZE;
 }
 
 const struct backend backend_msm = {

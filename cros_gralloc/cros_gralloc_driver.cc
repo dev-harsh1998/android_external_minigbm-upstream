@@ -14,6 +14,7 @@
 #include <linux/dma-buf.h>
 #include <linux/magic.h>
 #include <linux/memfd.h>
+#include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/vfs.h>
@@ -231,8 +232,11 @@ bool cros_gralloc_driver::get_resolved_format_and_use_flags(
 	uint32_t resolved_format;
 	uint64_t resolved_use_flags;
 	struct combination *combo;
+	const uint32_t limit = drv_get_max_texture_2d_size(drv_.get());
 
 	if (!descriptor->width || !descriptor->height || !descriptor->use_flags ||
+	    (descriptor->droid_format != HAL_PIXEL_FORMAT_BLOB &&
+	     (descriptor->width > limit || descriptor->height > limit)) ||
 	    descriptor->client_metadata_size > INT32_MAX - sizeof(cros_gralloc_buffer_metadata) ||
 	    (!descriptor->enable_metadata_fd && descriptor->client_metadata_size) ||
 	    (descriptor->droid_format == HAL_PIXEL_FORMAT_BLOB && descriptor->height != 1) ||
@@ -270,13 +274,7 @@ bool cros_gralloc_driver::is_supported(const struct cros_gralloc_buffer_descript
 {
 	uint32_t resolved_format;
 	uint64_t resolved_use_flags;
-	uint32_t max_texture_size = drv_get_max_texture_2d_size(drv_.get());
 	if (!get_resolved_format_and_use_flags(descriptor, &resolved_format, &resolved_use_flags))
-		return false;
-
-	// BLOB widths represent bytes, not a texture dimension.
-	if (descriptor->droid_format != HAL_PIXEL_FORMAT_BLOB &&
-	    (descriptor->width > max_texture_size || descriptor->height > max_texture_size))
 		return false;
 
 	return drv_is_size_supported(drv_.get(), descriptor->width, descriptor->height,
