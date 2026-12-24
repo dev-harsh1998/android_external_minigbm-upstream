@@ -254,6 +254,8 @@ PUBLIC struct gbm_bo *gbm_bo_import(struct gbm_device *gbm, uint32_t type, void 
 
 		drv_data.format_modifier = fd_modifier_data->modifier;
 		for (i = 0; i < num_planes; i++) {
+			if (fd_modifier_data->offsets[i] < 0 || fd_modifier_data->strides[i] <= 0)
+				return NULL;
 			if (num_fds != num_planes)
 				drv_data.fds[i] = fd_modifier_data->fds[0];
 			else
@@ -440,9 +442,11 @@ PUBLIC void *gbm_bo_map2(struct gbm_bo *bo, uint32_t x, uint32_t y, uint32_t wid
 			 uint32_t transfer_flags, uint32_t *stride, void **map_data, int plane)
 {
 	void *addr;
-	off_t offset;
+	uint64_t offset;
 	uint32_t map_flags;
 	struct rectangle rect = { .x = x, .y = y, .width = width, .height = height };
+	if (map_data)
+		*map_data = NULL;
 	if (!bo || width == 0 || height == 0 || !stride || !map_data || plane < 0 ||
 	    (size_t)plane >= drv_num_planes_from_format(drv_bo_get_format(bo->bo)))
 		return MAP_FAILED;
@@ -456,9 +460,11 @@ PUBLIC void *gbm_bo_map2(struct gbm_bo *bo, uint32_t x, uint32_t y, uint32_t wid
 
 	*stride = ((struct mapping *)*map_data)->vma->map_strides[plane];
 
-	offset = (off_t)*stride * rect.y;
-	offset += (off_t)rect.x * drv_bytes_per_pixel_from_format(drv_bo_get_format(bo->bo), plane);
-	if ((uint64_t)offset >= drv_bo_get_plane_size(bo->bo, plane)) {
+	uint32_t cpp = drv_bytes_per_pixel_from_format(drv_bo_get_format(bo->bo), plane);
+	offset = (uint64_t)*stride * rect.y + (uint64_t)rect.x * cpp;
+	uint64_t end = offset + (uint64_t)(rect.height - 1) * *stride + (uint64_t)rect.width * cpp;
+	if (((uint64_t)rect.x + rect.width) * cpp > *stride ||
+	    end > drv_bo_get_plane_size(bo->bo, plane)) {
 		drv_bo_unmap(bo->bo, *map_data);
 		*map_data = NULL;
 		return MAP_FAILED;

@@ -472,6 +472,28 @@ static int msm_bo_import(struct bo *bo, struct drv_import_fd_data *data)
 		}
 		/* Preserve allocator padding, even if the kernel rounded to a larger page. */
 		bo->meta = expected.meta;
+	} else if (data->format_modifier == DRM_FORMAT_MOD_LINEAR) {
+		/* GBM can import another allocator's linear layout. Its alignment and
+		 * first offset may differ, but each plane must contain all its samples.
+		 * Map from byte zero, including any prefix before the first plane. */
+		struct stat st;
+		if (fstat(data->fds[0], &st) || st.st_size <= 0 || (uint64_t)st.st_size > SIZE_MAX)
+			return -EINVAL;
+		for (size_t p = 0; p < bo->meta.num_planes; ++p) {
+			uint64_t end = p + 1 < bo->meta.num_planes ? (uint64_t)data->offsets[p + 1]
+								   : (uint64_t)st.st_size;
+			uint32_t row = drv_stride_from_format(data->format, data->width, p);
+			uint32_t rows = drv_height_from_format(data->format, data->height, p);
+			uint64_t required = (uint64_t)(rows - 1) * data->strides[p] + row;
+			if (data->strides[p] < row || end > (uint64_t)st.st_size ||
+			    end <= data->offsets[p] || end - data->offsets[p] > UINT32_MAX ||
+			    end - data->offsets[p] < required)
+				return -EINVAL;
+			bo->meta.offsets[p] = data->offsets[p];
+			bo->meta.strides[p] = data->strides[p];
+			bo->meta.sizes[p] = end - data->offsets[p];
+		}
+		bo->meta.total_size = st.st_size;
 	}
 	bo->meta.cached = msm_use_cached(data->use_flags);
 	return drv_prime_bo_import(bo, data);
