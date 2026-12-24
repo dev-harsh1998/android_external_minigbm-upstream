@@ -24,7 +24,9 @@
 #include <drm_fourcc.h>
 #include <errno.h>
 #include <log/log.h>
+#include <pthread.h>
 #include <sys/mman.h>
+#include <unistd.h>
 
 #ifdef __LP64__
 #define GBM_BASEPATH "/vendor/lib64/"
@@ -122,6 +124,11 @@ static int gbm_mesa_alloc(struct alloc_args *args)
 	/* gbm_mesa will create new fd, therefore it's our responsibility to close it once we don't
 	 * need the buffer */
 	args->out_fd = gbm_priv_ops.gbm_bo_get_fd(bo);
+	if (args->out_fd < 0) {
+		int error = errno ? -errno : -EIO;
+		gbm_priv_ops.gbm_bo_destroy(bo);
+		return error;
+	}
 
 	args->out_stride = gbm_priv_ops.gbm_bo_get_stride(bo);
 	args->out_modifier = gbm_priv_ops.gbm_bo_get_modifier(bo);
@@ -129,6 +136,8 @@ static int gbm_mesa_alloc(struct alloc_args *args)
 	/* Buffer is now handled through the system via out_fd, we can now destroy gbm_mesa bo */
 	gbm_priv_ops.gbm_bo_destroy(bo);
 
+	if (!args->out_stride || args->out_stride > INT32_MAX)
+		goto fail;
 	if (args->needs_map_stride) {
 		/* At least on Intel and nouveau map_stride after gbm_create is different from
 		 * map_stride after gbm_import, We care only about map_stride after importing. */
@@ -147,23 +156,30 @@ static int gbm_mesa_alloc(struct alloc_args *args)
 		bo = gbm_priv_ops.gbm_bo_import(args->gbm, GBM_BO_IMPORT_FD_MODIFIER, &data, 0);
 		if (!bo) {
 			ALOGE("Failed to import BO during map_stride query");
-			return -EINVAL;
+			goto fail;
 		}
 
 		int flags = GBM_BO_TRANSFER_READ | GBM_BO_TRANSFER_WRITE;
 
 		addr = gbm_priv_ops.gbm_bo_map(bo, 0, 0, args->width, args->height, flags,
 				  &args->out_map_stride, &map_data);
-		if (addr == MAP_FAILED) {
+		if (!addr || addr == MAP_FAILED) {
 			ALOGE("Failed to map the buffer at %s:%d", __FILE__, __LINE__);
-		} else {
-			gbm_priv_ops.gbm_bo_unmap(bo, map_data);
+			gbm_priv_ops.gbm_bo_destroy(bo);
+			goto fail;
 		}
-
+		gbm_priv_ops.gbm_bo_unmap(bo, map_data);
 		gbm_priv_ops.gbm_bo_destroy(bo);
+		if (!args->out_map_stride)
+			goto fail;
 	}
 
 	return 0;
+
+fail:
+	close(args->out_fd);
+	args->out_fd = -1;
+	return -EINVAL;
 }
 
 // MAPPER ONLY!
@@ -198,7 +214,8 @@ static void gbm_map(struct gbm_bo *bo, int w, int h, void **addr, void **map_dat
 
 	uint32_t stride = 0;
 	*addr = gbm_priv_ops.gbm_bo_map(bo, 0, 0, w, h, flags, &stride, map_data);
-	if (addr == MAP_FAILED) {
+	if (!*addr || *addr == MAP_FAILED) {
+		*addr = MAP_FAILED;
 		ALOGE("Failed to map the buffer at %s:%d", __FILE__, __LINE__);
 	}
 }
@@ -219,19 +236,23 @@ struct gbm_ops gbm_ops = {
 	.unmap = gbm_unmap,
 };
 
-static bool setup_gbm_priv_ops()
+static void setup_gbm_priv_ops(void)
 {
-	if (gbm_priv_ops.is_initialized) {
-		return true;
-	}
-
 	void *handle = dlopen(GBM_BASEPATH "libgbm_mesa.so", RTLD_NOW);
 	if (!handle) {
 		ALOGE("Failed to open libgbm_mesa.so: %s", dlerror());
-		return false;
+		return;
 	}
 
-#define LOAD_GBM_SYMBOL(sym) gbm_priv_ops.sym = (sym##_func)dlsym(handle, #sym);
+#define LOAD_GBM_SYMBOL(sym)                                                    \
+	do {                                                                    \
+		gbm_priv_ops.sym = (sym##_func)dlsym(handle, #sym);              \
+		if (!gbm_priv_ops.sym) {                                         \
+			ALOGE("Missing Mesa GBM symbol: " #sym);                 \
+			dlclose(handle);                                         \
+			return;                                                  \
+		}                                                                \
+	} while (0)
 	LOAD_GBM_SYMBOL(gbm_device_destroy);
 	LOAD_GBM_SYMBOL(gbm_create_device);
 	LOAD_GBM_SYMBOL(gbm_bo_create);
@@ -245,15 +266,11 @@ static bool setup_gbm_priv_ops()
 #undef LOAD_GBM_SYMBOL
 
 	gbm_priv_ops.is_initialized = true;
-
-	return true;
 }
 
 __attribute__((visibility("default"))) struct gbm_ops *get_gbm_ops()
 {
-	if (!setup_gbm_priv_ops()) {
-		return NULL;
-	}
-
-	return &gbm_ops;
+	static pthread_once_t once = PTHREAD_ONCE_INIT;
+	pthread_once(&once, setup_gbm_priv_ops);
+	return gbm_priv_ops.is_initialized ? &gbm_ops : NULL;
 }

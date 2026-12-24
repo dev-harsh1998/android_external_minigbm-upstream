@@ -41,6 +41,7 @@ extern "C" {
 #include <linux/dma-buf.h>
 #include <log/log.h>
 #include <memory>
+#include <mutex>
 #include <new>
 #include <stdlib.h>
 #include <string.h>
@@ -196,6 +197,12 @@ int open_drm_dev(bool card_node, std::function<bool(int, bool, std::string)> fou
 
 		drmVersionPtr drm_version;
 		drm_version = drmGetVersion(fd);
+		if (!drm_version || !drm_version->name) {
+			if (drm_version)
+				drmFreeVersion(drm_version);
+			close(fd);
+			continue;
+		}
 		std::string drm_name(drm_version->name);
 		drmFreeVersion(drm_version);
 
@@ -272,11 +279,12 @@ static bool is_separate_dc_gpu(UniqueFd *out_gpu_fd, int selected_fd)
 	if (!gpu_fd && selected_fd >= 0) {
 		drmVersionPtr drm_version = drmGetVersion(selected_fd);
 		if (drm_version) {
-			gpu_name = std::string(drm_version->name);
+			if (drm_version->name)
+				gpu_name = drm_version->name;
 			drmFreeVersion(drm_version);
 		}
 		separate_dc = is_separate_dc_gpu_name(gpu_name);
-		gpu_fd = UniqueFd(dup(selected_fd));
+		gpu_fd = UniqueFd(fcntl(selected_fd, F_DUPFD_CLOEXEC, 0));
 	}
 
 	*out_gpu_fd = std::move(gpu_fd);
@@ -289,6 +297,9 @@ static bool is_separate_dc_gpu(UniqueFd *out_gpu_fd, int selected_fd)
 static std::shared_ptr<GbmMesaDriver> gbm_mesa_get_or_init_driver(struct driver *drv,
 								  bool mapper_sphal)
 {
+	/* Allocation and import can both be the first user of this driver. */
+	static std::mutex init_mutex;
+	std::lock_guard<std::mutex> lock(init_mutex);
 	std::shared_ptr<GbmMesaDriver> gbm_mesa_drv;
 
 	if (!drv->priv) {
@@ -314,7 +325,8 @@ static std::shared_ptr<GbmMesaDriver> gbm_mesa_get_or_init_driver(struct driver 
 				drv_loge(
 				    "Unable to find/open /dev/card node with KMS capabilities.\n");
 		} else {
-			gbm_mesa_drv->gbm_node_fd = UniqueFd(dup(gbm_mesa_drv->gpu_node_fd.Get()));
+			gbm_mesa_drv->gbm_node_fd =
+			    UniqueFd(fcntl(gbm_mesa_drv->gpu_node_fd.Get(), F_DUPFD_CLOEXEC, 0));
 		}
 
 		if (!gbm_mesa_drv->gbm_node_fd) {
@@ -349,7 +361,9 @@ static std::shared_ptr<GbmMesaDriver> gbm_mesa_get_or_init_driver(struct driver 
 			return nullptr;
 		}
 
-		auto priv = new GbmMesaDriverPriv();
+		auto priv = new (std::nothrow) GbmMesaDriverPriv();
+		if (!priv)
+			return nullptr;
 		priv->gbm_mesa_drv = gbm_mesa_drv;
 		drv->priv = priv;
 	} else {
