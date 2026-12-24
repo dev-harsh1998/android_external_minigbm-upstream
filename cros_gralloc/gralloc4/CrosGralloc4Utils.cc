@@ -16,6 +16,7 @@
 #include <cutils/native_handle.h>
 #include <gralloctypes/Gralloc4.h>
 
+#include "cros_gralloc/cros_gralloc_buffer.h"
 #include "cros_gralloc/cros_gralloc_helpers.h"
 
 using aidl::android::hardware::graphics::common::PlaneLayout;
@@ -420,14 +421,26 @@ const std::unordered_map<uint32_t, std::vector<PlaneLayout>>& GetPlaneLayoutsMap
     return *kPlaneLayoutsMap;
 }
 
-int getPlaneLayouts(uint32_t drmFormat, std::vector<PlaneLayout>* outPlaneLayouts) {
+int getPlaneLayouts(const cros_gralloc_buffer* buffer, std::vector<PlaneLayout>* outPlaneLayouts) {
     const auto& planeLayoutsMap = GetPlaneLayoutsMap();
+    const auto drmFormat = buffer->get_format();
     const auto it = planeLayoutsMap.find(drmFormat);
-    if (it == planeLayoutsMap.end()) {
+    if (it == planeLayoutsMap.end() || it->second.size() > buffer->get_num_planes()) {
         ALOGE("Unknown plane layout for format %d", drmFormat);
         return -EINVAL;
     }
 
     *outPlaneLayouts = it->second;
+    for (size_t i = 0; i < outPlaneLayouts->size(); ++i) {
+        auto& plane = (*outPlaneLayouts)[i];
+        plane.offsetInBytes = buffer->get_plane_offset(i);
+        plane.strideInBytes = buffer->get_plane_stride(i);
+        plane.totalSizeInBytes = buffer->get_plane_size(i);
+        // Match the allocator's rounding for subsampled planes of odd-sized images.
+        plane.widthInSamples = (buffer->get_width() + plane.horizontalSubsampling - 1) /
+                               plane.horizontalSubsampling;
+        plane.heightInSamples = (buffer->get_height() + plane.verticalSubsampling - 1) /
+                                plane.verticalSubsampling;
+    }
     return 0;
 }

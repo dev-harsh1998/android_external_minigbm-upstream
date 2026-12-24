@@ -151,6 +151,10 @@ struct drv_import_fd_data {
 	uint32_t format;
 	uint32_t tiling;
 	uint64_t use_flags;
+	/* Android handles describe the allocator's complete layout, unlike GBM imports. */
+	const uint32_t *plane_sizes;
+	uint64_t total_size;
+	uint32_t pixel_stride;
 };
 
 struct vma {
@@ -187,6 +191,9 @@ int drv_get_fd(struct driver *drv);
 const char *drv_get_name(struct driver *drv);
 
 struct combination *drv_get_combination(struct driver *drv, uint32_t format, uint64_t use_flags);
+
+bool drv_is_size_supported(struct driver *drv, uint32_t width, uint32_t height, uint32_t format,
+			   uint64_t use_flags);
 
 struct bo *drv_bo_new(struct driver *drv, uint32_t width, uint32_t height, uint32_t format,
 		      uint64_t use_flags, bool is_test_buffer);

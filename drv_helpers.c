@@ -560,13 +560,8 @@ void drv_add_combinations(struct driver *drv, const uint32_t *formats, uint32_t 
 {
 	uint32_t i;
 
-	for (i = 0; i < num_formats; i++) {
-		struct combination combo = { .format = formats[i],
-					     .metadata = *metadata,
-					     .use_flags = use_flags };
-
-		drv_array_append(drv->combos, &combo);
-	}
+	for (i = 0; i < num_formats; i++)
+		drv_add_combination(drv, formats[i], metadata, use_flags);
 }
 
 void drv_modify_combination(struct driver *drv, uint32_t format, struct format_metadata *metadata,

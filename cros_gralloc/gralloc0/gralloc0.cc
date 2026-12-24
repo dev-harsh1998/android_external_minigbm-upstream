@@ -74,6 +74,7 @@ enum {
 static int gralloc0_droid_yuv_format(int droid_format)
 {
 	return (droid_format == HAL_PIXEL_FORMAT_YCbCr_420_888 ||
+		droid_format == HAL_PIXEL_FORMAT_YCrCb_420_SP ||
 		droid_format == HAL_PIXEL_FORMAT_YV12);
 }
 
@@ -508,9 +509,10 @@ static int gralloc0_lock_async_ycbcr(struct gralloc_module_t const *module, buff
 
 	switch (hnd->format) {
 	case DRM_FORMAT_NV12:
+	case DRM_FORMAT_NV21:
 		ycbcr->y = addr[0];
-		ycbcr->cb = addr[1];
-		ycbcr->cr = addr[1] + 1;
+		ycbcr->cb = addr[1] + (hnd->format == DRM_FORMAT_NV21);
+		ycbcr->cr = addr[1] + (hnd->format == DRM_FORMAT_NV12);
 		ycbcr->ystride = (!map_flags) ? strides[0] : hnd->strides[0];
 		ycbcr->cstride = (!map_flags) ? strides[1] : hnd->strides[1];
 		ycbcr->chroma_step = 2;

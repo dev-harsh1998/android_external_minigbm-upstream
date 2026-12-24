@@ -16,6 +16,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <xf86drm.h>
 
 #include "drv_helpers.h"
@@ -72,6 +73,7 @@ static unsigned get_pitch_alignment(struct bo *bo)
 {
 	switch (bo->meta.format) {
 	case DRM_FORMAT_NV12:
+	case DRM_FORMAT_NV21:
 		return VENUS_STRIDE_ALIGN;
 	case DRM_FORMAT_P010:
 		return VENUS_STRIDE_ALIGN * 2;
@@ -88,36 +90,44 @@ static unsigned get_pitch_alignment(struct bo *bo)
 	}
 }
 
-static void msm_calculate_layout(struct bo *bo)
+static int msm_calculate_layout(struct bo *bo)
 {
 	uint32_t width, height;
 
 	width = bo->meta.width;
 	height = bo->meta.height;
+	if (!width || !height || width > INT32_MAX || height > INT32_MAX)
+		return -EINVAL;
 
 	/* NV12 format requires extra padding with platform
 	 * specific alignments for venus driver
 	 */
-	if (bo->meta.format == DRM_FORMAT_NV12 || bo->meta.format == DRM_FORMAT_P010) {
-		uint32_t y_stride, uv_stride, y_scanline, uv_scanline, y_plane, uv_plane, size,
-		    extra_padding;
+	if (bo->meta.format == DRM_FORMAT_NV12 || bo->meta.format == DRM_FORMAT_NV21 ||
+	    bo->meta.format == DRM_FORMAT_P010) {
+		uint32_t y_stride, uv_stride, y_scanline, uv_scanline, extra_padding;
+		uint64_t y_plane, uv_plane, size;
 
 		// P010 has the same layout as NV12.  The difference is that each
 		// pixel in P010 takes 2 bytes, while in NV12 each pixel takes 1 byte.
-		if (bo->meta.format == DRM_FORMAT_P010)
+		if (bo->meta.format == DRM_FORMAT_P010) {
+			if (width > UINT32_MAX / 2 - (get_pitch_alignment(bo) - 1) / 2)
+				return -EOVERFLOW;
 			width *= 2;
+		}
 
 		y_stride = ALIGN(width, get_pitch_alignment(bo));
 		uv_stride = ALIGN(width, get_pitch_alignment(bo));
 		y_scanline = ALIGN(height, VENUS_SCANLINE_ALIGN * 2);
 		uv_scanline = ALIGN(DIV_ROUND_UP(height, 2),
 				    VENUS_SCANLINE_ALIGN * (bo->meta.tiling ? 2 : 1));
-		y_plane = y_stride * y_scanline;
-		uv_plane = uv_stride * uv_scanline;
+		y_plane = (uint64_t)y_stride * y_scanline;
+		uv_plane = (uint64_t)uv_stride * uv_scanline;
+		if (y_plane + uv_plane > UINT32_MAX)
+			return -EOVERFLOW;
 
 		if (bo->meta.tiling == MSM_UBWC_TILING) {
-			y_plane = ALIGN(y_plane, PLANE_SIZE_ALIGN);
-			uv_plane = ALIGN(uv_plane, PLANE_SIZE_ALIGN);
+			y_plane = ALIGN(y_plane, (uint64_t)PLANE_SIZE_ALIGN);
+			uv_plane = ALIGN(uv_plane, (uint64_t)PLANE_SIZE_ALIGN);
 			y_plane += get_ubwc_meta_size(width, height, 32, 8);
 			uv_plane += get_ubwc_meta_size(width >> 1, height >> 1, 16, 8);
 			extra_padding = NV12_UBWC_PADDING(y_stride);
@@ -125,12 +135,14 @@ static void msm_calculate_layout(struct bo *bo)
 			extra_padding = NV12_LINEAR_PADDING;
 		}
 
+		size = ALIGN(y_plane + uv_plane + extra_padding, (uint64_t)BUFFER_SIZE_ALIGN);
+		if (size > UINT32_MAX)
+			return -EOVERFLOW;
 		bo->meta.strides[0] = y_stride;
 		bo->meta.sizes[0] = y_plane;
 		bo->meta.offsets[1] = y_plane;
 		bo->meta.strides[1] = uv_stride;
-		size = y_plane + uv_plane + extra_padding;
-		bo->meta.total_size = ALIGN(size, BUFFER_SIZE_ALIGN);
+		bo->meta.total_size = size;
 		bo->meta.sizes[1] = bo->meta.total_size - bo->meta.sizes[0];
 	} else {
 		uint32_t stride, alignw, alignh;
@@ -148,7 +160,15 @@ static void msm_calculate_layout(struct bo *bo)
 			alignh = ALIGN(height, DEFAULT_ALIGNMENT);
 		}
 
+		if (alignw > INT32_MAX ||
+		    alignw > UINT32_MAX / drv_bytes_per_pixel_from_format(bo->meta.format, 0))
+			return -EOVERFLOW;
 		stride = drv_stride_from_format(bo->meta.format, alignw, 0);
+		uint64_t rows = alignh;
+		if (bo->meta.num_planes == 3)
+			rows += DIV_ROUND_UP(alignh, 2);
+		if (rows * stride > UINT32_MAX)
+			return -EOVERFLOW;
 
 		/* Calculate size and assign stride, size, offset to each plane based on format */
 		drv_bo_from_format(bo, stride, 1, alignh, bo->meta.format);
@@ -157,16 +177,22 @@ static void msm_calculate_layout(struct bo *bo)
 			const uint32_t u_size =
 			    drv_size_from_format(bo->meta.format, bo->meta.strides[2], alignh, 2);
 			const uint32_t padding = ALIGN(u_size, PLANE_SIZE_ALIGN) - u_size;
+			if (bo->meta.total_size > UINT32_MAX - padding)
+				return -EOVERFLOW;
 			bo->meta.total_size += padding;
 		}
 
 		/* For all RGB UBWC formats */
 		if (bo->meta.tiling == MSM_UBWC_TILING) {
-			bo->meta.sizes[0] += get_ubwc_meta_size(width, height, 16, 4);
+			uint32_t meta_size = get_ubwc_meta_size(width, height, 16, 4);
+			if (bo->meta.sizes[0] > UINT32_MAX - meta_size)
+				return -EOVERFLOW;
+			bo->meta.sizes[0] += meta_size;
 			bo->meta.total_size = bo->meta.sizes[0];
 			assert(IS_ALIGNED(bo->meta.total_size, BUFFER_SIZE_ALIGN));
 		}
 	}
+	return 0;
 }
 
 static bool is_ubwc_fmt(uint32_t format)
@@ -206,16 +232,7 @@ static void msm_add_ubwc_combinations(struct driver *drv, const uint32_t *format
 static bool should_avoid_ubwc(void)
 {
 #ifdef __ANDROID__
-    static bool prop_parsed = false, prop_value = false;
-    const char *prop_buf;
-    if (prop_parsed) {
-        return prop_value;
-    } else {
-        prop_buf = drv_get_os_option("vendor.minigbm.avoid_ubwc");
-        prop_value = prop_buf && !strcmp(prop_buf, "true");
-        prop_parsed = true;
-        return prop_value;
-    }
+	return drv_get_os_option_bool("vendor.minigbm.avoid_ubwc", false);
 #endif
 #ifndef __ANDROID__
 	/* waffle is buggy and, requests a renderable buffer (which on qcom platforms, we
@@ -259,6 +276,10 @@ static int msm_init(struct driver *drv)
 	drv_modify_combination(drv, DRM_FORMAT_NV12, &LINEAR_METADATA,
 			       BO_USE_CAMERA_READ | BO_USE_CAMERA_WRITE | BO_USE_SCANOUT |
 				   BO_USE_HW_VIDEO_ENCODER);
+	/* Explicit YCrCb_420_SP uses the same linear pitches, with V before U. */
+	drv_add_combination(drv, DRM_FORMAT_NV21, &LINEAR_METADATA,
+			    BO_USE_TEXTURE_MASK | BO_USE_CAMERA_READ | BO_USE_CAMERA_WRITE |
+				BO_USE_SCANOUT);
 
 	/*
 	 * R8 format is used for Android's HAL_PIXEL_FORMAT_BLOB and is used for JPEG snapshots
@@ -369,60 +390,75 @@ static int msm_bo_flush(struct bo *bo, struct mapping *mapping)
 	return 0;
 }
 
-static int msm_bo_create_for_modifier(struct bo *bo, uint32_t width, uint32_t height,
-				      uint32_t format, const uint64_t modifier)
+static int msm_compute_metadata(struct bo *bo, uint32_t width, uint32_t height, uint32_t format,
+				uint64_t flags, const uint64_t *modifiers, uint32_t count)
+{
+	struct combination *combo;
+	if (!count) {
+		combo = drv_get_combination(bo->drv, format, flags);
+	} else {
+		/* Only pick modifiers actually registered for this format and device. */
+		combo = NULL;
+		for (uint32_t i = 0; i < drv_array_size(bo->drv->combos); i++) {
+			struct combination *candidate = drv_array_at_idx(bo->drv->combos, i);
+			if (candidate->format == format &&
+			    drv_has_modifier(modifiers, count, candidate->metadata.modifier) &&
+			    (!combo || candidate->metadata.priority > combo->metadata.priority))
+				combo = candidate;
+		}
+	}
+	if (!combo)
+		return -EINVAL;
+
+	bo->meta.tiling = combo->metadata.tiling;
+	bo->meta.format_modifier = combo->metadata.modifier;
+	bo->meta.cached = msm_use_cached(flags);
+	return msm_calculate_layout(bo);
+}
+
+static int msm_create_from_metadata(struct bo *bo)
 {
 	struct drm_msm_gem_new req = { 0 };
 	int ret;
 
-	bo->meta.tiling = (modifier == DRM_FORMAT_MOD_QCOM_COMPRESSED) ? MSM_UBWC_TILING : 0;
-	msm_calculate_layout(bo);
-
-	req.flags = msm_use_cached(bo->meta.use_flags) ? MSM_BO_CACHED : (MSM_BO_WC | MSM_BO_SCANOUT);
-	bo->meta.cached = !!(req.flags & MSM_BO_CACHED);
+	req.flags = bo->meta.cached ? MSM_BO_CACHED : (MSM_BO_WC | MSM_BO_SCANOUT);
 	req.size = bo->meta.total_size;
 
 	ret = drmIoctl(bo->drv->fd, DRM_IOCTL_MSM_GEM_NEW, &req);
 	if (ret) {
-		drv_loge("DRM_IOCTL_MSM_GEM_NEW failed with %s\n", strerror(errno));
-		return -errno;
+		int error = errno ? errno : EIO;
+		drv_loge("DRM_IOCTL_MSM_GEM_NEW failed with %s\n", strerror(error));
+		return -error;
 	}
 
 	bo->handle.u32 = req.handle;
 
-	bo->meta.format_modifier = modifier;
 	return 0;
 }
 
-static int msm_bo_create_with_modifiers(struct bo *bo, uint32_t width, uint32_t height,
-					uint32_t format, const uint64_t *modifiers, uint32_t count)
+static int msm_bo_import(struct bo *bo, struct drv_import_fd_data *data)
 {
-	static const uint64_t modifier_order[] = {
-		DRM_FORMAT_MOD_QCOM_COMPRESSED,
-		DRM_FORMAT_MOD_LINEAR,
-	};
-
-	uint64_t modifier =
-	    drv_pick_modifier(modifiers, count, modifier_order, ARRAY_SIZE(modifier_order));
-
-	if (!bo->drv->compression && modifier == DRM_FORMAT_MOD_QCOM_COMPRESSED)
-		modifier = DRM_FORMAT_MOD_LINEAR;
-
-	return msm_bo_create_for_modifier(bo, width, height, format, modifier);
-}
-
-/* msm_bo_create will create linear buffers for now */
-static int msm_bo_create(struct bo *bo, uint32_t width, uint32_t height, uint32_t format,
-			 uint64_t flags)
-{
-	struct combination *combo = drv_get_combination(bo->drv, format, flags);
-
-	if (!combo) {
-		drv_loge("invalid format = %d, flags = %" PRIx64 " combination\n", format, flags);
-		return -EINVAL;
+	if (data->plane_sizes) {
+		struct bo expected = *bo;
+		struct stat st;
+		if (msm_compute_metadata(&expected, data->width, data->height, data->format,
+					 data->use_flags, NULL, 0) ||
+		    expected.meta.format_modifier != data->format_modifier ||
+		    expected.meta.tiling != data->tiling ||
+		    expected.meta.total_size != data->total_size ||
+		    drv_bo_get_pixel_stride(&expected) != data->pixel_stride ||
+		    fstat(data->fds[0], &st) || st.st_size < 0 ||
+		    (uint64_t)st.st_size < expected.meta.total_size)
+			return -EINVAL;
+		for (size_t p = 0; p < expected.meta.num_planes; p++) {
+			if (expected.meta.strides[p] != data->strides[p] ||
+			    expected.meta.offsets[p] != data->offsets[p] ||
+			    expected.meta.sizes[p] != data->plane_sizes[p])
+				return -EINVAL;
+		}
 	}
-
-	return msm_bo_create_for_modifier(bo, width, height, format, combo->metadata.modifier);
+	bo->meta.cached = msm_use_cached(data->use_flags);
+	return drv_prime_bo_import(bo, data);
 }
 
 static void *msm_bo_map(struct bo *bo, struct vma *vma, uint32_t map_flags)
@@ -448,10 +484,10 @@ static void *msm_bo_map(struct bo *bo, struct vma *vma, uint32_t map_flags)
 const struct backend backend_msm = {
 	.name = "msm",
 	.init = msm_init,
-	.bo_create = msm_bo_create,
-	.bo_create_with_modifiers = msm_bo_create_with_modifiers,
+	.bo_compute_metadata = msm_compute_metadata,
+	.bo_create_from_metadata = msm_create_from_metadata,
 	.bo_destroy = drv_gem_bo_destroy,
-	.bo_import = drv_prime_bo_import,
+	.bo_import = msm_bo_import,
 	.bo_export = drv_prime_bo_export,
 	.bo_map = msm_bo_map,
 	.bo_unmap = drv_bo_munmap,

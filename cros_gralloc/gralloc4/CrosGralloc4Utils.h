@@ -13,6 +13,7 @@
 #include <hidl/HidlSupport.h>
 
 struct cros_gralloc_buffer_descriptor;
+class cros_gralloc_buffer;
 
 std::string getPixelFormatString(android::hardware::graphics::common::V1_2::PixelFormat format);
 
@@ -36,5 +37,5 @@ int convertToFenceFd(const android::hardware::hidl_handle& fence_handle, int* ou
 android::hardware::hidl_handle convertToFenceHandle(int fence_fd, char* native_handle_storage);
 
 int getPlaneLayouts(
-        uint32_t drm_format,
+        const cros_gralloc_buffer* buffer,
         std::vector<aidl::android::hardware::graphics::common::PlaneLayout>* out_layouts);

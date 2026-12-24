@@ -445,18 +445,7 @@ int32_t CrosGrallocMapperV5::getStandardMetadata(const cros_gralloc_buffer* cros
     }
     if constexpr (metadataType == StandardMetadataType::PLANE_LAYOUTS) {
         std::vector<PlaneLayout> planeLayouts;
-        getPlaneLayouts(crosBuffer->get_format(), &planeLayouts);
-
-        for (size_t plane = 0; plane < planeLayouts.size(); plane++) {
-            PlaneLayout& planeLayout = planeLayouts[plane];
-            planeLayout.offsetInBytes = crosBuffer->get_plane_offset(plane);
-            planeLayout.strideInBytes = crosBuffer->get_plane_stride(plane);
-            planeLayout.totalSizeInBytes = crosBuffer->get_plane_size(plane);
-            planeLayout.widthInSamples =
-                    crosBuffer->get_width() / planeLayout.horizontalSubsampling;
-            planeLayout.heightInSamples =
-                    crosBuffer->get_height() / planeLayout.verticalSubsampling;
-        }
+        if (getPlaneLayouts(crosBuffer, &planeLayouts)) return -AIMAPPER_ERROR_UNSUPPORTED;
 
         return provide(planeLayouts);
     }

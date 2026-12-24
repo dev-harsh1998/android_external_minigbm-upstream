@@ -317,8 +317,11 @@ struct combination *drv_get_combination(struct driver *drv, uint32_t format, uin
 struct bo *drv_bo_new(struct driver *drv, uint32_t width, uint32_t height, uint32_t format,
 		      uint64_t use_flags, bool is_test_buffer)
 {
-
 	struct bo *bo;
+	if (!width || !height || width > INT32_MAX || height > INT32_MAX) {
+		errno = EINVAL;
+		return NULL;
+	}
 	bo = (struct bo *)calloc(1, sizeof(*bo));
 
 	if (!bo)
@@ -339,6 +342,23 @@ struct bo *drv_bo_new(struct driver *drv, uint32_t width, uint32_t height, uint3
 	}
 
 	return bo;
+}
+
+bool drv_is_size_supported(struct driver *drv, uint32_t width, uint32_t height, uint32_t format,
+			   uint64_t use_flags)
+{
+	if (!width || !height || width > INT32_MAX || height > INT32_MAX ||
+	    (uint64_t)width * height > UINT32_MAX)
+		return false;
+	if (!drv->backend->bo_compute_metadata)
+		return true;
+
+	/* Exercise the same padding and overflow checks without allocating a GEM object. */
+	struct bo *bo = drv_bo_create(drv, width, height, format, use_flags | BO_USE_TEST_ALLOC);
+	if (!bo)
+		return false;
+	drv_bo_destroy(bo);
+	return true;
 }
 
 static void drv_bo_mapping_destroy(struct bo *bo)
@@ -474,7 +494,7 @@ struct bo *drv_bo_create(struct driver *drv, uint32_t width, uint32_t height, ui
 	if (!is_test_alloc)
 		drv_bo_acquire(bo);
 
-	if (drv->log_bos)
+	if (!is_test_alloc && drv->log_bos)
 		drv_bo_log_info(bo, "legacy created");
 
 	return bo;
@@ -486,6 +506,10 @@ struct bo *drv_bo_create_with_modifiers(struct driver *drv, uint32_t width, uint
 	int ret;
 	struct bo *bo;
 
+	if (!modifiers || !count) {
+		errno = EINVAL;
+		return NULL;
+	}
 	if (!drv->backend->bo_create_with_modifiers && !drv->backend->bo_compute_metadata) {
 		errno = ENOENT;
 		return NULL;
@@ -510,6 +534,7 @@ struct bo *drv_bo_create_with_modifiers(struct driver *drv, uint32_t width, uint
 
 	if (ret) {
 		free(bo);
+		errno = ret < 0 ? -ret : EIO;
 		return NULL;
 	}
 

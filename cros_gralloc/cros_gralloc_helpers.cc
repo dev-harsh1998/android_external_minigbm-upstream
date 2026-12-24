@@ -71,6 +71,8 @@ uint32_t cros_gralloc_convert_format(int format)
 		return DRM_FORMAT_FLEX_IMPLEMENTATION_DEFINED;
 	case HAL_PIXEL_FORMAT_YCbCr_420_888:
 		return DRM_FORMAT_FLEX_YCbCr_420_888;
+	case HAL_PIXEL_FORMAT_YCrCb_420_SP:
+		return DRM_FORMAT_NV21;
 	case HAL_PIXEL_FORMAT_Y8:
 		return DRM_FORMAT_R8;
 	case HAL_PIXEL_FORMAT_Y16:

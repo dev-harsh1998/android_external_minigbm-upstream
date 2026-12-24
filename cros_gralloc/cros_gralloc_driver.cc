@@ -201,6 +201,12 @@ bool cros_gralloc_driver::get_resolved_format_and_use_flags(
 	uint64_t resolved_use_flags;
 	struct combination *combo;
 
+	if (!descriptor->use_flags ||
+	    (descriptor->droid_format == HAL_PIXEL_FORMAT_BLOB && descriptor->height != 1) ||
+	    (descriptor->droid_format == HAL_PIXEL_FORMAT_YV12 &&
+	     ((descriptor->width | descriptor->height) & 1)))
+		return false;
+
 	drv_resolve_format_and_use_flags(drv_.get(), descriptor->drm_format, descriptor->use_flags,
 					 &resolved_format, &resolved_use_flags);
 
@@ -235,11 +241,13 @@ bool cros_gralloc_driver::is_supported(const struct cros_gralloc_buffer_descript
 	if (!get_resolved_format_and_use_flags(descriptor, &resolved_format, &resolved_use_flags))
 		return false;
 
-	// Allow blob buffers to go beyond the limit.
-	if (descriptor->droid_format == HAL_PIXEL_FORMAT_BLOB)
-		return true;
+	// BLOB widths represent bytes, not a texture dimension.
+	if (descriptor->droid_format != HAL_PIXEL_FORMAT_BLOB &&
+	    (descriptor->width > max_texture_size || descriptor->height > max_texture_size))
+		return false;
 
-	return descriptor->width <= max_texture_size && descriptor->height <= max_texture_size;
+	return drv_is_size_supported(drv_.get(), descriptor->width, descriptor->height,
+				     resolved_format, resolved_use_flags);
 }
 
 int cros_gralloc_driver::create_reserved_region(const std::string &buffer_name,
@@ -402,6 +410,10 @@ int32_t cros_gralloc_driver::retain(buffer_handle_t handle)
 		return -EINVAL;
 	}
 
+	if (hnd->reserved_region_size >= hnd->total_size)
+		return -EINVAL;
+	uint32_t plane_sizes[DRV_MAX_PLANES];
+	memcpy(plane_sizes, hnd->sizes, sizeof(plane_sizes));
 	struct drv_import_fd_data data = {
 		.format_modifier = hnd->format_modifier,
 		.width = hnd->width,
@@ -409,6 +421,9 @@ int32_t cros_gralloc_driver::retain(buffer_handle_t handle)
 		.format = hnd->format,
 		.tiling = hnd->tiling,
 		.use_flags = hnd->use_flags,
+		.plane_sizes = plane_sizes,
+		.total_size = hnd->total_size - hnd->reserved_region_size,
+		.pixel_stride = hnd->pixel_stride,
 	};
 	memcpy(data.fds, hnd->fds, sizeof(data.fds));
 	memcpy(data.strides, hnd->strides, sizeof(data.strides));
