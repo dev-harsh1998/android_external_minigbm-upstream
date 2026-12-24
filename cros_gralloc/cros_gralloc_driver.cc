@@ -509,14 +509,8 @@ int32_t cros_gralloc_driver::release(buffer_handle_t handle)
 {
 	std::lock_guard<std::mutex> lock(mutex_);
 
-	auto hnd = cros_gralloc_convert_handle(handle);
-	if (!hnd) {
-		ALOGE("Failed to release: invalid handle.");
-		return -EINVAL;
-	}
-
-	auto buffer_it = buffers_.find(hnd);
-	if (buffer_it == buffers_.end()) {
+	auto buffer_it = buffers_.find(reinterpret_cast<cros_gralloc_handle_t>(handle));
+	if (buffer_it == buffers_.end() || !cros_gralloc_convert_handle(handle)) {
 		ALOGE("Failed to release: unregistered handle.");
 		return -EINVAL;
 	}
@@ -534,13 +528,7 @@ int32_t cros_gralloc_driver::lock(buffer_handle_t handle, int32_t acquire_fence,
 
 	std::lock_guard<std::mutex> lock(mutex_);
 
-	auto hnd = cros_gralloc_convert_handle(handle);
-	if (!hnd) {
-		ALOGE("Invalid handle.");
-		return -EINVAL;
-	}
-
-	auto buffer = get_buffer(hnd);
+	auto buffer = get_buffer(reinterpret_cast<cros_gralloc_handle_t>(handle));
 	if (!buffer) {
 		ALOGE("Invalid reference (lock() called on unregistered handle).");
 		return -ENOENT;
@@ -553,13 +541,7 @@ int32_t cros_gralloc_driver::unlock(buffer_handle_t handle, int32_t *release_fen
 {
 	std::lock_guard<std::mutex> lock(mutex_);
 
-	auto hnd = cros_gralloc_convert_handle(handle);
-	if (!hnd) {
-		ALOGE("Invalid handle.");
-		return -EINVAL;
-	}
-
-	auto buffer = get_buffer(hnd);
+	auto buffer = get_buffer(reinterpret_cast<cros_gralloc_handle_t>(handle));
 	if (!buffer) {
 		ALOGE("Invalid reference (unlock() called on unregistered handle).");
 		return -EINVAL;
@@ -579,13 +561,7 @@ int32_t cros_gralloc_driver::invalidate(buffer_handle_t handle)
 {
 	std::lock_guard<std::mutex> lock(mutex_);
 
-	auto hnd = cros_gralloc_convert_handle(handle);
-	if (!hnd) {
-		ALOGE("Invalid handle.");
-		return -EINVAL;
-	}
-
-	auto buffer = get_buffer(hnd);
+	auto buffer = get_buffer(reinterpret_cast<cros_gralloc_handle_t>(handle));
 	if (!buffer) {
 		ALOGE("Invalid reference (invalidate() called on unregistered handle).");
 		return -EINVAL;
@@ -598,13 +574,7 @@ int32_t cros_gralloc_driver::flush(buffer_handle_t handle)
 {
 	std::lock_guard<std::mutex> lock(mutex_);
 
-	auto hnd = cros_gralloc_convert_handle(handle);
-	if (!hnd) {
-		ALOGE("Invalid handle.");
-		return -EINVAL;
-	}
-
-	auto buffer = get_buffer(hnd);
+	auto buffer = get_buffer(reinterpret_cast<cros_gralloc_handle_t>(handle));
 	if (!buffer) {
 		ALOGE("Invalid reference (flush() called on unregistered handle).");
 		return -EINVAL;
@@ -675,18 +645,19 @@ cros_gralloc_buffer *cros_gralloc_driver::get_buffer(cros_gralloc_handle_t hnd)
 	return buffer_it->second.get();
 }
 
-void cros_gralloc_driver::with_buffer(cros_gralloc_handle_t hnd,
+bool cros_gralloc_driver::with_buffer(buffer_handle_t handle,
 				      const std::function<void(cros_gralloc_buffer *)> &function)
 {
 	std::lock_guard<std::mutex> lock(mutex_);
 
-	auto buffer = get_buffer(hnd);
+	auto buffer = get_buffer(reinterpret_cast<cros_gralloc_handle_t>(handle));
 	if (!buffer) {
 		ALOGE("Invalid reference (with_buffer() called on unregistered handle).");
-		return;
+		return false;
 	}
 
 	function(buffer);
+	return true;
 }
 
 void cros_gralloc_driver::with_each_buffer(

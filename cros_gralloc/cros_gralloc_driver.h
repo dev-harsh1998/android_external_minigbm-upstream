@@ -46,7 +46,7 @@ class cros_gralloc_driver
 
 	uint32_t get_resolved_drm_format(uint32_t drm_format, uint64_t use_flags);
 
-	void with_buffer(cros_gralloc_handle_t hnd,
+	bool with_buffer(buffer_handle_t handle,
 			 const std::function<void(cros_gralloc_buffer *)> &function);
 	void with_each_buffer(const std::function<void(cros_gralloc_buffer *)> &function);
 

@@ -423,6 +423,15 @@ int32_t cros_gralloc_buffer::lock(const struct rectangle *rect, uint32_t map_fla
 		if ((map_flags & ~allowed) || (hnd_->use_flags & BO_USE_PROTECTED))
 			return -EINVAL;
 
+		struct rectangle r = *rect;
+		if (!r.width && !r.height && !r.x && !r.y) {
+			r.width = hnd_->width;
+			r.height = hnd_->height;
+		}
+		if (!r.width || !r.height || r.x > hnd_->width || r.width > hnd_->width - r.x ||
+		    r.y > hnd_->height || r.height > hnd_->height - r.y)
+			return -EINVAL;
+
 		/* BLOBs must support simultaneous readers and writers in place. */
 		if (hnd_->droid_format == HAL_PIXEL_FORMAT_BLOB)
 			map_flags = allowed;
@@ -435,17 +444,6 @@ int32_t cros_gralloc_buffer::lock(const struct rectangle *rect, uint32_t map_fla
 			if (ret)
 				return ret;
 		} else {
-			struct rectangle r = *rect;
-
-			if (!r.width && !r.height && !r.x && !r.y) {
-				/*
-				 * Android IMapper.hal: An accessRegion of all-zeros means the
-				 * entire buffer.
-				 */
-				r.width = drv_bo_get_width(bo_);
-				r.height = drv_bo_get_height(bo_);
-			}
-
 			if (drv_bo_map(bo_, &r, map_flags, &lock_data_[0], 0) == MAP_FAILED)
 				return -EFAULT;
 		}

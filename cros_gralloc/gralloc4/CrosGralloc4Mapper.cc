@@ -85,7 +85,8 @@ Return<void> CrosGralloc4Mapper::importBuffer(const hidl_handle& handle, importB
     }
 
     const native_handle_t* bufferHandle = handle.getNativeHandle();
-    if (!bufferHandle || bufferHandle->numFds == 0) {
+    const auto raw = cros_gralloc_convert_handle(bufferHandle);
+    if (!raw || !raw->reserved_region_size) {
         ALOGE("Failed to importBuffer. Bad handle.");
         hidlCb(Error::BAD_BUFFER, nullptr);
         return Void();
@@ -93,8 +94,9 @@ Return<void> CrosGralloc4Mapper::importBuffer(const hidl_handle& handle, importB
 
     native_handle_t* importedBufferHandle = native_handle_clone(bufferHandle);
     if (!importedBufferHandle) {
+        const auto error = errno == EBADF ? Error::BAD_BUFFER : Error::NO_RESOURCES;
         ALOGE("Failed to importBuffer. Handle clone failed: %s.", strerror(errno));
-        hidlCb(Error::NO_RESOURCES, nullptr);
+        hidlCb(error, nullptr);
         return Void();
     }
 
@@ -102,7 +104,7 @@ Return<void> CrosGralloc4Mapper::importBuffer(const hidl_handle& handle, importB
     if (ret) {
         native_handle_close(importedBufferHandle);
         native_handle_delete(importedBufferHandle);
-        hidlCb(Error::NO_RESOURCES, nullptr);
+        hidlCb(ret == -EINVAL ? Error::BAD_BUFFER : Error::NO_RESOURCES, nullptr);
         return Void();
     }
 
@@ -141,7 +143,7 @@ Return<Error> CrosGralloc4Mapper::validateBufferSize(void* rawHandle,
     }
 
     native_handle_t* bufferHandle = reinterpret_cast<native_handle_t*>(rawHandle);
-    if (!bufferHandle) {
+    if (!mDriver->with_buffer(bufferHandle, [](cros_gralloc_buffer*) {})) {
         ALOGE("Failed to validateBufferSize. Empty handle.");
         return Error::BAD_BUFFER;
     }
@@ -158,6 +160,7 @@ Return<Error> CrosGralloc4Mapper::validateBufferSize(void* rawHandle,
         return Error::BAD_BUFFER;
     }
 
+    if (descriptor.layerCount != 1) return Error::BAD_VALUE;
     if (descriptor.width != crosHandle->width) {
         ALOGE("Failed to validateBufferSize. Width mismatch (%d vs %d).", descriptor.width,
               crosHandle->width);
@@ -193,14 +196,17 @@ Return<void> CrosGralloc4Mapper::getTransportSize(void* rawHandle, getTransportS
     }
 
     native_handle_t* bufferHandle = reinterpret_cast<native_handle_t*>(rawHandle);
-    if (!bufferHandle) {
+    uint32_t numFds = 0;
+    if (!mDriver->with_buffer(bufferHandle, [&](cros_gralloc_buffer* buffer) {
+            numFds = buffer->get_num_planes() + 1;
+        })) {
         ALOGE("Failed to getTransportSize. Bad handle.");
         hidlCb(Error::BAD_BUFFER, 0, 0);
         return Void();
     }
 
     // No local process data is currently stored on the native handle.
-    hidlCb(Error::NONE, bufferHandle->numFds, bufferHandle->numInts);
+    hidlCb(Error::NONE, numFds, handle_data_size - numFds);
     return Void();
 }
 
@@ -431,9 +437,14 @@ Return<void> CrosGralloc4Mapper::get(void* rawHandle, const MetadataType& metada
         return Void();
     }
 
-    mDriver->with_buffer(crosHandle, [&, this](cros_gralloc_buffer* crosBuffer) {
-        get(crosBuffer, metadataType, hidlCb);
+    Error status = Error::BAD_BUFFER;
+    mDriver->with_buffer(crosHandle, [&](cros_gralloc_buffer* crosBuffer) {
+        get(crosBuffer, metadataType, [&](Error error, const hidl_vec<uint8_t>& data) {
+            status = error;
+            encodedMetadata = data;
+        });
     });
+    hidlCb(status, encodedMetadata);
     return Void();
 }
 
@@ -517,16 +528,18 @@ Return<void> CrosGralloc4Mapper::get(const cros_gralloc_buffer* crosBuffer,
 
         status = android::gralloc4::encodePlaneLayouts(planeLayouts, &encodedMetadata);
     } else if (metadataType == android::gralloc4::MetadataType_Crop) {
-        const uint32_t numPlanes = crosBuffer->get_num_planes();
-        const uint32_t w = crosBuffer->get_width();
-        const uint32_t h = crosBuffer->get_height();
+        std::vector<PlaneLayout> planes;
+        if (getPlaneLayouts(crosBuffer, &planes)) {
+            hidlCb(Error::UNSUPPORTED, encodedMetadata);
+            return Void();
+        }
         std::vector<aidl::android::hardware::graphics::common::Rect> crops;
-        for (uint32_t plane = 0; plane < numPlanes; plane++) {
+        for (const auto& plane : planes) {
             aidl::android::hardware::graphics::common::Rect crop;
             crop.left = 0;
             crop.top = 0;
-            crop.right = w;
-            crop.bottom = h;
+            crop.right = plane.widthInSamples;
+            crop.bottom = plane.heightInSamples;
             crops.push_back(crop);
         }
 
@@ -640,7 +653,7 @@ Return<Error> CrosGralloc4Mapper::set(void* rawHandle, const MetadataType& metad
         return Error::UNSUPPORTED;
     }
 
-    Error error = Error::NONE;
+    Error error = Error::BAD_BUFFER;
     mDriver->with_buffer(crosHandle, [&, this](cros_gralloc_buffer* crosBuffer) {
         error = set(crosBuffer, metadataType, encodedMetadata);
     });
@@ -1007,9 +1020,14 @@ Return<void> CrosGralloc4Mapper::dumpBuffer(void* rawHandle, dumpBuffer_cb hidlC
         return Void();
     }
 
-    mDriver->with_buffer(crosHandle, [&, this](cros_gralloc_buffer* crosBuffer) {
-        dumpBuffer(crosBuffer, hidlCb);
+    Error status = Error::BAD_BUFFER;
+    mDriver->with_buffer(crosHandle, [&](cros_gralloc_buffer* crosBuffer) {
+        dumpBuffer(crosBuffer, [&](Error error, const BufferDump& dump) {
+            status = error;
+            bufferDump = dump;
+        });
     });
+    hidlCb(status, bufferDump);
     return Void();
 }
 
@@ -1026,7 +1044,12 @@ Return<void> CrosGralloc4Mapper::dumpBuffer(const cros_gralloc_buffer* crosBuffe
     std::vector<MetadataDump> metadataDumps;
 
     MetadataType metadataType = android::gralloc4::MetadataType_BufferId;
-    auto metadata_get_callback = [&](Error, hidl_vec<uint8_t> metadata) {
+    Error status = Error::NONE;
+    auto metadata_get_callback = [&](Error error, hidl_vec<uint8_t> metadata) {
+        if (error != Error::NONE) {
+            if (error != Error::UNSUPPORTED) status = error;
+            return;
+        }
         MetadataDump metadataDump;
         metadataDump.metadataType = metadataType;
         metadataDump.metadata = metadata;
@@ -1085,7 +1108,7 @@ Return<void> CrosGralloc4Mapper::dumpBuffer(const cros_gralloc_buffer* crosBuffe
     get(crosBuffer, metadataType, metadata_get_callback);
 
     bufferDump.metadataDump = metadataDumps;
-    hidlCb(Error::NONE, bufferDump);
+    hidlCb(status, bufferDump);
     return Void();
 }
 
@@ -1101,8 +1124,9 @@ Return<void> CrosGralloc4Mapper::dumpBuffers(dumpBuffers_cb hidlCb) {
     Error error = Error::NONE;
 
     const auto dumpBufferCallback = [&](Error err, BufferDump bufferDump) {
-        error = err;
-        if (error == Error::NONE) {
+        if (err != Error::NONE) {
+            error = err;
+        } else {
             bufferDumps.push_back(bufferDump);
         }
     };
@@ -1138,8 +1162,9 @@ Return<void> CrosGralloc4Mapper::getReservedRegion(void* rawHandle, getReservedR
     void* reservedRegionAddr = nullptr;
     uint64_t reservedRegionSize = 0;
 
-    Error error = Error::NONE;
+    Error error = Error::BAD_BUFFER;
     mDriver->with_buffer(crosHandle, [&](cros_gralloc_buffer* crosBuffer) {
+        error = Error::NONE;
         int ret = crosBuffer->get_client_reserved_region(&reservedRegionAddr, &reservedRegionSize);
         if (ret) {
             reservedRegionAddr = nullptr;

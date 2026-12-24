@@ -18,6 +18,7 @@
 #include <memory>
 
 #include "cros_gralloc/cros_gralloc_arm.h"
+#include "cros_gralloc/cros_gralloc_buffer_metadata.h"
 #include "cros_gralloc/cros_gralloc_driver.h"
 #include "cros_gralloc/cros_gralloc_handle.h"
 #include "cros_gralloc/gralloc4/CrosGralloc4Utils.h"
@@ -60,11 +61,11 @@ constexpr const AIMapper_MetadataType kArmMetadataTypeFormatDataType{
         GRALLOC_ARM_METADATA_TYPE_NAME, static_cast<int64_t>(ArmMetadataType::FORMAT_DATA_TYPE)};
 
 static bool isStandardMetadata(AIMapper_MetadataType metadataType) {
-    return strcmp(STANDARD_METADATA_NAME, metadataType.name) == 0;
+    return metadataType.name && strcmp(STANDARD_METADATA_NAME, metadataType.name) == 0;
 }
 
 static bool isArmMetadata(AIMapper_MetadataType metadataType) {
-    return strcmp(GRALLOC_ARM_METADATA_TYPE_NAME, metadataType.name) == 0;
+    return metadataType.name && strcmp(GRALLOC_ARM_METADATA_TYPE_NAME, metadataType.name) == 0;
 }
 
 class CrosGrallocMapperV5 final : public vendor::mapper::IMapperV5Impl {
@@ -93,10 +94,10 @@ class CrosGrallocMapperV5 final : public vendor::mapper::IMapperV5Impl {
     AIMapper_Error rereadLockedBuffer(buffer_handle_t _Nonnull buffer) override;
 
     int32_t getMetadata(buffer_handle_t _Nonnull buffer, AIMapper_MetadataType metadataType,
-                        void* _Nonnull outData, size_t outDataSize) override;
+                        void* _Nullable outData, size_t outDataSize) override;
 
     int32_t getStandardMetadata(buffer_handle_t _Nonnull buffer, int64_t standardMetadataType,
-                                void* _Nonnull outData, size_t outDataSize) override;
+                                void* _Nullable outData, size_t outDataSize) override;
 
     AIMapper_Error setMetadata(buffer_handle_t _Nonnull buffer, AIMapper_MetadataType metadataType,
                                const void* _Nonnull metadata, size_t metadataSize) override;
@@ -130,12 +131,11 @@ class CrosGrallocMapperV5 final : public vendor::mapper::IMapperV5Impl {
     AIMapper_Error setStandardMetadata(cros_gralloc_buffer* crosBuffer,
                                        typename StandardMetadata<TYPE>::value_type&& value);
 
-    void dumpBuffer(
-            const cros_gralloc_buffer* crosBuffer,
-            std::function<void(AIMapper_MetadataType, const std::vector<uint8_t>&)> callback);
+    using Dump = std::vector<std::pair<AIMapper_MetadataType, std::vector<uint8_t>>>;
+    AIMapper_Error collectDump(const cros_gralloc_buffer* buffer, Dump& dump);
 
     int32_t getArmMetadata(buffer_handle_t _Nonnull buffer, int64_t armMetadataType,
-                           void* _Nonnull outData, size_t outDataSize);
+                           void* _Nullable outData, size_t outDataSize);
 };
 
 AIMapper_Error CrosGrallocMapperV5::importBuffer(
@@ -184,12 +184,14 @@ AIMapper_Error CrosGrallocMapperV5::freeBuffer(buffer_handle_t _Nonnull buffer) 
 AIMapper_Error CrosGrallocMapperV5::getTransportSize(buffer_handle_t _Nonnull bufferHandle,
                                                      uint32_t* _Nonnull outNumFds,
                                                      uint32_t* _Nonnull outNumInts) {
+    *outNumFds = *outNumInts = 0;
     VALIDATE_DRIVER_AND_BUFFER_HANDLE(bufferHandle)
 
-    // No local process data is currently stored on the native handle.
-    *outNumFds = bufferHandle->numFds;
-    *outNumInts = bufferHandle->numInts;
-    return AIMAPPER_ERROR_NONE;
+    const bool found = mDriver->with_buffer(bufferHandle, [&](cros_gralloc_buffer* buffer) {
+        *outNumFds = buffer->get_num_planes() + 1;
+        *outNumInts = handle_data_size - *outNumFds;
+    });
+    return found ? AIMAPPER_ERROR_NONE : AIMAPPER_ERROR_BAD_BUFFER;
 }
 
 AIMapper_Error CrosGrallocMapperV5::lock(buffer_handle_t _Nonnull bufferHandle, uint64_t cpuUsage,
@@ -205,35 +207,13 @@ AIMapper_Error CrosGrallocMapperV5::lock(buffer_handle_t _Nonnull bufferHandle, 
         return AIMAPPER_ERROR_BAD_VALUE;
     }
 
-    cros_gralloc_handle_t crosHandle = cros_gralloc_convert_handle(bufferHandle);
-    if (crosHandle == nullptr) {
-        ALOGE("Failed to lock. Invalid handle.");
-        return AIMAPPER_ERROR_BAD_BUFFER;
-    }
-
-    struct rectangle rect;
-
-    // An access region of all zeros means the entire buffer.
-    if (region.left == 0 && region.top == 0 && region.right == 0 && region.bottom == 0) {
-        rect = {0, 0, crosHandle->width, crosHandle->height};
-    } else {
+    // Check the bounds against the registered copy under the driver's mutex.
+    struct rectangle rect{};
+    if (region.left || region.top || region.right || region.bottom) {
         if (region.left < 0 || region.top < 0 || region.right <= region.left ||
             region.bottom <= region.top) {
             ALOGE("Failed to lock. Invalid accessRegion: [%d, %d, %d, %d]", region.left, region.top,
                   region.right, region.bottom);
-            return AIMAPPER_ERROR_BAD_VALUE;
-        }
-
-        if (region.right > crosHandle->width) {
-            ALOGE("Failed to lock. Invalid region: width greater than buffer width (%d vs %d).",
-                  region.right, crosHandle->width);
-            return AIMAPPER_ERROR_BAD_VALUE;
-        }
-
-        if (region.bottom > crosHandle->height) {
-            ALOGE("Failed to lock. Invalid region: height greater than buffer height (%d vs "
-                  "%d).",
-                  region.bottom, crosHandle->height);
             return AIMAPPER_ERROR_BAD_VALUE;
         }
 
@@ -288,7 +268,7 @@ AIMapper_Error CrosGrallocMapperV5::rereadLockedBuffer(buffer_handle_t _Nonnull 
 }
 
 int32_t CrosGrallocMapperV5::getMetadata(buffer_handle_t _Nonnull buffer,
-                                         AIMapper_MetadataType metadataType, void* _Nonnull outData,
+                                         AIMapper_MetadataType metadataType, void* _Nullable outData,
                                          size_t outDataSize) {
     if (isStandardMetadata(metadataType)) {
         return getStandardMetadata(buffer, metadataType.value, outData, outDataSize);
@@ -301,17 +281,14 @@ int32_t CrosGrallocMapperV5::getMetadata(buffer_handle_t _Nonnull buffer,
 }
 
 int32_t CrosGrallocMapperV5::getArmMetadata(buffer_handle_t _Nonnull buffer,
-                                            int64_t armMetadataType, void* _Nonnull outData,
+                                            int64_t armMetadataType, void* _Nullable outData,
                                             size_t outDataSize) {
-    cros_gralloc_handle_t crosHandle = cros_gralloc_convert_handle(buffer);
-    if (!crosHandle) {
-        ALOGE("Failed to get. Invalid handle.");
-        return -AIMAPPER_ERROR_BAD_BUFFER;
-    }
-    int32_t retValue = -AIMAPPER_ERROR_UNSUPPORTED;
+    if (!mDriver) return -AIMAPPER_ERROR_NO_RESOURCES;
+    if (!outData) outDataSize = 0;
+    int32_t retValue = -AIMAPPER_ERROR_BAD_BUFFER;
     switch (armMetadataType) {
         case ArmMetadataType::PLANE_FDS: {
-            mDriver->with_buffer(crosHandle, [&](cros_gralloc_buffer* crosBuffer) {
+            mDriver->with_buffer(buffer, [&](cros_gralloc_buffer* crosBuffer) {
                 uint32_t num_planes = crosBuffer->get_num_planes();
 
                 retValue = sizeof(int64_t) * (1 + num_planes);
@@ -331,7 +308,7 @@ int32_t CrosGrallocMapperV5::getArmMetadata(buffer_handle_t _Nonnull buffer,
             break;
         }
         case ArmMetadataType::FORMAT_DATA_TYPE: {
-            mDriver->with_buffer(crosHandle, [&](cros_gralloc_buffer* crosBuffer) {
+            mDriver->with_buffer(buffer, [&](cros_gralloc_buffer* crosBuffer) {
                 uint32_t pf = crosBuffer->get_format();
                 int64_t fdt = static_cast<int64_t>(DataTypeFromDrmPixelFormat(pf));
 
@@ -350,7 +327,7 @@ int32_t CrosGrallocMapperV5::getArmMetadata(buffer_handle_t _Nonnull buffer,
 }
 
 int32_t CrosGrallocMapperV5::getStandardMetadata(buffer_handle_t _Nonnull bufferHandle,
-                                                 int64_t standardType, void* _Nonnull outData,
+                                                 int64_t standardType, void* _Nullable outData,
                                                  size_t outDataSize) {
     // Can't use VALIDATE_DRIVER_AND_BUFFER_HANDLE because we need to negate the error
     // for this call
@@ -363,14 +340,11 @@ int32_t CrosGrallocMapperV5::getStandardMetadata(buffer_handle_t _Nonnull buffer
         return -AIMAPPER_ERROR_BAD_BUFFER;
     }
 
-    cros_gralloc_handle_t crosHandle = cros_gralloc_convert_handle(bufferHandle);
-    if (!crosHandle) {
-        ALOGE("Failed to get. Invalid handle.");
-        return -AIMAPPER_ERROR_BAD_BUFFER;
-    }
-
-    int32_t retValue = -AIMAPPER_ERROR_UNSUPPORTED;
-    mDriver->with_buffer(crosHandle, [&](cros_gralloc_buffer* crosBuffer) {
+    if (!outData) outDataSize = 0;
+    if (standardType < 0 || static_cast<uint64_t>(standardType) > SIZE_MAX)
+        return -AIMAPPER_ERROR_UNSUPPORTED;
+    int32_t retValue = -AIMAPPER_ERROR_BAD_BUFFER;
+    mDriver->with_buffer(bufferHandle, [&](cros_gralloc_buffer* crosBuffer) {
         auto provider = [&]<StandardMetadataType T>(auto&& provide) -> int32_t {
             return getStandardMetadata(crosBuffer, provide, StandardMetadata<T>{});
         };
@@ -454,16 +428,15 @@ int32_t CrosGrallocMapperV5::getStandardMetadata(const cros_gralloc_buffer* cros
         return provide(planeLayouts);
     }
     if constexpr (metadataType == StandardMetadataType::CROP) {
-        const uint32_t numPlanes = crosBuffer->get_num_planes();
-        const uint32_t w = crosBuffer->get_width();
-        const uint32_t h = crosBuffer->get_height();
+        std::vector<PlaneLayout> planes;
+        if (getPlaneLayouts(crosBuffer, &planes)) return -AIMAPPER_ERROR_UNSUPPORTED;
         std::vector<aidl::android::hardware::graphics::common::Rect> crops;
-        for (uint32_t plane = 0; plane < numPlanes; plane++) {
+        for (const auto& plane : planes) {
             aidl::android::hardware::graphics::common::Rect crop;
             crop.left = 0;
             crop.top = 0;
-            crop.right = w;
-            crop.bottom = h;
+            crop.right = plane.widthInSamples;
+            crop.bottom = plane.heightInSamples;
             crops.push_back(crop);
         }
 
@@ -501,6 +474,11 @@ int32_t CrosGrallocMapperV5::getStandardMetadata(const cros_gralloc_buffer* cros
             return cta ? provide(*cta) : 0;
         }
     }
+    if constexpr (metadataType == StandardMetadataType::SMPTE2094_50) {
+        std::optional<std::vector<uint8_t>> payload;
+        if (crosBuffer->get_smpte2094_50(&payload)) return -AIMAPPER_ERROR_NO_RESOURCES;
+        return provide(payload);
+    }
     return -AIMAPPER_ERROR_UNSUPPORTED;
 }
 
@@ -522,12 +500,6 @@ AIMapper_Error CrosGrallocMapperV5::setStandardMetadata(buffer_handle_t _Nonnull
                                                         size_t metadataSize) {
     VALIDATE_DRIVER_AND_BUFFER_HANDLE(bufferHandle)
 
-    cros_gralloc_handle_t crosHandle = cros_gralloc_convert_handle(bufferHandle);
-    if (!crosHandle) {
-        ALOGE("Failed to get. Invalid handle.");
-        return AIMAPPER_ERROR_BAD_BUFFER;
-    }
-
     auto standardType = static_cast<StandardMetadataType>(standardTypeRaw);
 
     switch (standardType) {
@@ -546,6 +518,7 @@ AIMapper_Error CrosGrallocMapperV5::setStandardMetadata(buffer_handle_t _Nonnull
         case StandardMetadataType::CTA861_3:
         case StandardMetadataType::DATASPACE:
         case StandardMetadataType::SMPTE2086:
+        case StandardMetadataType::SMPTE2094_50:
             break;
 
         // Everything else unsupported
@@ -553,13 +526,35 @@ AIMapper_Error CrosGrallocMapperV5::setStandardMetadata(buffer_handle_t _Nonnull
             return AIMAPPER_ERROR_UNSUPPORTED;
     }
 
-    AIMapper_Error status = AIMAPPER_ERROR_UNSUPPORTED;
-    mDriver->with_buffer(crosHandle, [&](cros_gralloc_buffer* crosBuffer) {
+    // Limit the input before the platform decoder allocates a dynamic payload.
+    constexpr size_t nameLength = std::char_traits<char>::length(STANDARD_METADATA_NAME);
+    constexpr size_t headerSize = nameLength + 2 * sizeof(int64_t);
+    if (metadataSize) {
+        if (!metadata || metadataSize < headerSize ||
+            metadataSize > headerSize + sizeof(int64_t) +
+                                   cros_gralloc_buffer_metadata::MAX_SMPTE2094_50_SIZE)
+            return AIMAPPER_ERROR_UNSUPPORTED;
+        int64_t length;
+        memcpy(&length, metadata, sizeof(length));
+        if (length != nameLength) return AIMAPPER_ERROR_UNSUPPORTED;
+        if (standardType == StandardMetadataType::SMPTE2094_50) {
+            if (metadataSize < headerSize + sizeof(length)) return AIMAPPER_ERROR_UNSUPPORTED;
+            memcpy(&length, static_cast<const uint8_t*>(metadata) + headerSize, sizeof(length));
+            if (length < 0 || length != metadataSize - headerSize - sizeof(length))
+                return AIMAPPER_ERROR_UNSUPPORTED;
+        }
+    }
+    AIMapper_Error status = AIMAPPER_ERROR_BAD_BUFFER;
+    mDriver->with_buffer(bufferHandle, [&](cros_gralloc_buffer* crosBuffer) {
         auto applier = [&]<StandardMetadataType T>(auto&& value) -> AIMapper_Error {
+            const int32_t size = StandardMetadata<T>::value::encode(value, nullptr, 0);
+            if (size < 0 || static_cast<size_t>(size) != metadataSize)
+                return AIMAPPER_ERROR_UNSUPPORTED;
             return setStandardMetadata<T>(crosBuffer, std::forward<decltype(value)>(value));
         };
 
         status = applyStandardMetadata(standardType, metadata, metadataSize, applier);
+        if (status == AIMAPPER_ERROR_BAD_VALUE) status = AIMAPPER_ERROR_UNSUPPORTED;
     });
     return status;
 }
@@ -579,6 +574,9 @@ AIMapper_Error CrosGrallocMapperV5::setStandardMetadata(
     }
     if constexpr (TYPE == StandardMetadataType::SMPTE2086) {
         ret = crosBuffer->set_smpte2086(value);
+    }
+    if constexpr (TYPE == StandardMetadataType::SMPTE2094_50) {
+        ret = crosBuffer->set_smpte2094_50(value);
     }
 
     if (ret) {
@@ -619,7 +617,7 @@ AIMapper_Error CrosGrallocMapperV5::listSupportedMetadataTypes(
             describeStandard(StandardMetadataType::PLANE_LAYOUTS, true, false),
             describeStandard(StandardMetadataType::CROP, true, false),
             describeStandard(StandardMetadataType::DATASPACE, true, true),
-            describeStandard(StandardMetadataType::COMPRESSION, true, false),
+            describeStandard(StandardMetadataType::SMPTE2094_50, true, true),
             describeStandard(StandardMetadataType::BLEND_MODE, true, true),
             describeStandard(StandardMetadataType::SMPTE2086, true, true),
             describeStandard(StandardMetadataType::CTA861_3, true, true),
@@ -632,79 +630,49 @@ AIMapper_Error CrosGrallocMapperV5::listSupportedMetadataTypes(
     return AIMAPPER_ERROR_NONE;
 }
 
-void CrosGrallocMapperV5::dumpBuffer(
-        const cros_gralloc_buffer* crosBuffer,
-        std::function<void(AIMapper_MetadataType, const std::vector<uint8_t>&)> callback) {
-    // Temp buffer of ~10kb, should be large enough for any of the metadata we want to dump
-    std::vector<uint8_t> tempBuffer;
-    tempBuffer.resize(10000);
-    AIMapper_MetadataType metadataType;
-    metadataType.name = STANDARD_METADATA_NAME;
-
-    // Take an instance of the empty StandardMetadat<T> class just to allow auto-deduction
-    // to happen as explicit template invocation on lambdas is ugly
-    auto dump = [&]<StandardMetadataType T>(StandardMetadata<T>) {
-        // Nested templated lambdas! Woo! But the cleanness of the result is worth it
-        // The outer lambda exists basically just to capture the StandardMetadataType that's
-        // being dumped, as the `provider` parameter of getStandardMetadata only knows
-        // the value_type that the enum maps to but not the enum value itself, which we need to
-        // construct the `AIMapper_MetadataType` to pass to the dump callback
-        auto dumpInner = [&](const typename StandardMetadata<T>::value_type& value) -> int32_t {
-            int32_t size =
-                    StandardMetadata<T>::value::encode(value, tempBuffer.data(), tempBuffer.size());
-            // The initial size should always be large enough, but just in case...
-            if (size > tempBuffer.size()) {
-                tempBuffer.resize(size * 2);
-                size = StandardMetadata<T>::value::encode(value, tempBuffer.data(),
-                                                          tempBuffer.size());
-            }
-            // If the first resize failed _somehow_, just give up. Also don't notify if any
-            // errors occurred during encoding.
-            if (size >= 0 && size <= tempBuffer.size()) {
-                metadataType.value = static_cast<int64_t>(T);
-                callback(metadataType, tempBuffer);
-            }
-            // We don't actually care about the return value in this case, but why not use the
-            // real value anyway
-            return size;
-        };
-        getStandardMetadata(crosBuffer, dumpInner, StandardMetadata<T>{});
-    };
-
-    // So clean. So pretty.
-    dump(StandardMetadata<StandardMetadataType::BUFFER_ID>{});
-    dump(StandardMetadata<StandardMetadataType::NAME>{});
-    dump(StandardMetadata<StandardMetadataType::WIDTH>{});
-    dump(StandardMetadata<StandardMetadataType::HEIGHT>{});
-    dump(StandardMetadata<StandardMetadataType::LAYER_COUNT>{});
-    dump(StandardMetadata<StandardMetadataType::PIXEL_FORMAT_REQUESTED>{});
-    dump(StandardMetadata<StandardMetadataType::PIXEL_FORMAT_FOURCC>{});
-    dump(StandardMetadata<StandardMetadataType::PIXEL_FORMAT_MODIFIER>{});
-    dump(StandardMetadata<StandardMetadataType::USAGE>{});
-    dump(StandardMetadata<StandardMetadataType::ALLOCATION_SIZE>{});
-    dump(StandardMetadata<StandardMetadataType::PROTECTED_CONTENT>{});
-    dump(StandardMetadata<StandardMetadataType::COMPRESSION>{});
-    dump(StandardMetadata<StandardMetadataType::INTERLACED>{});
-    dump(StandardMetadata<StandardMetadataType::CHROMA_SITING>{});
-    dump(StandardMetadata<StandardMetadataType::PLANE_LAYOUTS>{});
-    dump(StandardMetadata<StandardMetadataType::DATASPACE>{});
-    dump(StandardMetadata<StandardMetadataType::BLEND_MODE>{});
+AIMapper_Error CrosGrallocMapperV5::collectDump(const cros_gralloc_buffer* buffer, Dump& dump) {
+    const AIMapper_MetadataTypeDescription* descriptions;
+    size_t count;
+    listSupportedMetadataTypes(&descriptions, &count);
+    for (size_t i = 0; i < count; ++i) {
+        const auto type = descriptions[i].metadataType;
+        if (!isStandardMetadata(type) || !descriptions[i].isGettable) continue;
+        int32_t result = -AIMAPPER_ERROR_UNSUPPORTED;
+        invokeWithStandardMetadata(
+                [&]<StandardMetadataType T>(StandardMetadata<T> tag) {
+                    auto encode = [&](const typename StandardMetadata<T>::value_type& value) {
+                        using Codec = typename StandardMetadata<T>::value;
+                        int32_t size = Codec::encode(value, nullptr, 0);
+                        if (size <= 0) return size;
+                        std::vector<uint8_t> bytes(size);
+                        if (Codec::encode(value, bytes.data(), bytes.size()) != size)
+                            return -AIMAPPER_ERROR_NO_RESOURCES;
+                        dump.emplace_back(type, std::move(bytes));
+                        return size;
+                    };
+                    result = getStandardMetadata(buffer, encode, tag);
+                },
+                static_cast<StandardMetadataType>(type.value),
+                std::make_index_sequence<ndk::internal::enum_values<StandardMetadataType>.size()>{});
+        if (result < 0 && result != -AIMAPPER_ERROR_UNSUPPORTED)
+            return AIMAPPER_ERROR_NO_RESOURCES;
+    }
+    return AIMAPPER_ERROR_NONE;
 }
 
 AIMapper_Error CrosGrallocMapperV5::dumpBuffer(
         buffer_handle_t _Nonnull bufferHandle,
         AIMapper_DumpBufferCallback _Nonnull dumpBufferCallback, void* _Null_unspecified context) {
     VALIDATE_DRIVER_AND_BUFFER_HANDLE(bufferHandle)
-    cros_gralloc_handle_t crosHandle = cros_gralloc_convert_handle(bufferHandle);
-    if (!crosHandle) {
-        ALOGE("Failed to get. Invalid handle.");
-        return AIMAPPER_ERROR_BAD_BUFFER;
-    }
-    auto callback = [&](AIMapper_MetadataType type, const std::vector<uint8_t>& buffer) {
-        dumpBufferCallback(context, type, buffer.data(), buffer.size());
-    };
-    mDriver->with_buffer(
-            crosHandle, [&](cros_gralloc_buffer* crosBuffer) { dumpBuffer(crosBuffer, callback); });
+    Dump dump;
+    AIMapper_Error result = AIMAPPER_ERROR_BAD_BUFFER;
+    mDriver->with_buffer(bufferHandle, [&](cros_gralloc_buffer* buffer) {
+        result = collectDump(buffer, dump);
+    });
+    if (result != AIMAPPER_ERROR_NONE) return result;
+    // Client callbacks can re-enter the mapper. Release the driver mutex first.
+    for (const auto& [type, bytes] : dump)
+        dumpBufferCallback(context, type, bytes.data(), bytes.size());
     return AIMAPPER_ERROR_NONE;
 }
 
@@ -712,13 +680,17 @@ AIMapper_Error CrosGrallocMapperV5::dumpAllBuffers(
         AIMapper_BeginDumpBufferCallback _Nonnull beginDumpBufferCallback,
         AIMapper_DumpBufferCallback _Nonnull dumpBufferCallback, void* _Null_unspecified context) {
     REQUIRE_DRIVER()
-    auto callback = [&](AIMapper_MetadataType type, const std::vector<uint8_t>& buffer) {
-        dumpBufferCallback(context, type, buffer.data(), buffer.size());
-    };
-    mDriver->with_each_buffer([&](cros_gralloc_buffer* crosBuffer) {
-        beginDumpBufferCallback(context);
-        dumpBuffer(crosBuffer, callback);
+    std::vector<Dump> dumps;
+    AIMapper_Error result = AIMAPPER_ERROR_NONE;
+    mDriver->with_each_buffer([&](cros_gralloc_buffer* buffer) {
+        if (result == AIMAPPER_ERROR_NONE) result = collectDump(buffer, dumps.emplace_back());
     });
+    if (result != AIMAPPER_ERROR_NONE) return result;
+    for (const auto& dump : dumps) {
+        beginDumpBufferCallback(context);
+        for (const auto& [type, bytes] : dump)
+            dumpBufferCallback(context, type, bytes.data(), bytes.size());
+    }
     return AIMAPPER_ERROR_NONE;
 }
 
@@ -728,14 +700,8 @@ AIMapper_Error CrosGrallocMapperV5::getReservedRegion(buffer_handle_t _Nonnull b
     *outReservedRegion = nullptr;
     *outReservedSize = 0;
     VALIDATE_DRIVER_AND_BUFFER_HANDLE(buffer)
-    cros_gralloc_handle_t crosHandle = cros_gralloc_convert_handle(buffer);
-    if (!crosHandle) {
-        ALOGE("Failed to getReservedRegion. Invalid handle.");
-        return AIMAPPER_ERROR_BAD_BUFFER;
-    }
-
     AIMapper_Error error = AIMAPPER_ERROR_BAD_BUFFER;
-    mDriver->with_buffer(crosHandle, [&](cros_gralloc_buffer* crosBuffer) {
+    mDriver->with_buffer(buffer, [&](cros_gralloc_buffer* crosBuffer) {
         if (!crosBuffer->get_client_reserved_region(outReservedRegion, outReservedSize)) {
             error = AIMAPPER_ERROR_NONE;
         }
