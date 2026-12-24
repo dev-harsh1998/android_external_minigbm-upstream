@@ -22,6 +22,7 @@
 #include "cros_gralloc/cros_gralloc_driver.h"
 #include "cros_gralloc/cros_gralloc_handle.h"
 #include "cros_gralloc/gralloc4/CrosGralloc4Utils.h"
+#include "Metadata.h"
 
 using namespace ::aidl::android::hardware::graphics::common;
 using namespace ::android::hardware::graphics::mapper;
@@ -126,10 +127,6 @@ class CrosGrallocMapperV5 final : public vendor::mapper::IMapperV5Impl {
     template <typename F, StandardMetadataType TYPE>
     int32_t getStandardMetadata(const cros_gralloc_buffer* crosBuffer, F&& provide,
                                 StandardMetadata<TYPE>);
-
-    template <StandardMetadataType TYPE>
-    AIMapper_Error setStandardMetadata(cros_gralloc_buffer* crosBuffer,
-                                       typename StandardMetadata<TYPE>::value_type&& value);
 
     using Dump = std::vector<std::pair<AIMapper_MetadataType, std::vector<uint8_t>>>;
     AIMapper_Error collectDump(const cros_gralloc_buffer* buffer, Dump& dump);
@@ -501,91 +498,11 @@ AIMapper_Error CrosGrallocMapperV5::setStandardMetadata(buffer_handle_t _Nonnull
                                                         size_t metadataSize) {
     VALIDATE_DRIVER_AND_BUFFER_HANDLE(bufferHandle)
 
-    auto standardType = static_cast<StandardMetadataType>(standardTypeRaw);
-
-    switch (standardType) {
-        // Read-only values
-        case StandardMetadataType::BUFFER_ID:
-        case StandardMetadataType::NAME:
-        case StandardMetadataType::WIDTH:
-        case StandardMetadataType::HEIGHT:
-        case StandardMetadataType::LAYER_COUNT:
-        case StandardMetadataType::PIXEL_FORMAT_REQUESTED:
-        case StandardMetadataType::USAGE:
-            return AIMAPPER_ERROR_BAD_VALUE;
-
-        // Supported to set
-        case StandardMetadataType::BLEND_MODE:
-        case StandardMetadataType::CTA861_3:
-        case StandardMetadataType::DATASPACE:
-        case StandardMetadataType::SMPTE2086:
-        case StandardMetadataType::SMPTE2094_50:
-            break;
-
-        // Everything else unsupported
-        default:
-            return AIMAPPER_ERROR_UNSUPPORTED;
-    }
-
-    // Limit the input before the platform decoder allocates a dynamic payload.
-    constexpr size_t nameLength = std::char_traits<char>::length(STANDARD_METADATA_NAME);
-    constexpr size_t headerSize = nameLength + 2 * sizeof(int64_t);
-    if (metadataSize) {
-        if (!metadata || metadataSize < headerSize ||
-            metadataSize > headerSize + sizeof(int64_t) +
-                                   cros_gralloc_buffer_metadata::MAX_SMPTE2094_50_SIZE)
-            return AIMAPPER_ERROR_UNSUPPORTED;
-        int64_t length;
-        memcpy(&length, metadata, sizeof(length));
-        if (length != nameLength) return AIMAPPER_ERROR_UNSUPPORTED;
-        if (standardType == StandardMetadataType::SMPTE2094_50) {
-            if (metadataSize < headerSize + sizeof(length)) return AIMAPPER_ERROR_UNSUPPORTED;
-            memcpy(&length, static_cast<const uint8_t*>(metadata) + headerSize, sizeof(length));
-            if (length < 0 || length != metadataSize - headerSize - sizeof(length))
-                return AIMAPPER_ERROR_UNSUPPORTED;
-        }
-    }
     AIMapper_Error status = AIMAPPER_ERROR_BAD_BUFFER;
     mDriver->with_buffer(bufferHandle, [&](cros_gralloc_buffer* crosBuffer) {
-        auto applier = [&]<StandardMetadataType T>(auto&& value) -> AIMapper_Error {
-            const int32_t size = StandardMetadata<T>::value::encode(value, nullptr, 0);
-            if (size < 0 || static_cast<size_t>(size) != metadataSize)
-                return AIMAPPER_ERROR_UNSUPPORTED;
-            return setStandardMetadata<T>(crosBuffer, std::forward<decltype(value)>(value));
-        };
-
-        status = applyStandardMetadata(standardType, metadata, metadataSize, applier);
-        if (status == AIMAPPER_ERROR_BAD_VALUE) status = AIMAPPER_ERROR_UNSUPPORTED;
+        status = cros_gralloc::setMetadataValue(crosBuffer, standardTypeRaw, metadata, metadataSize);
     });
     return status;
-}
-
-template <StandardMetadataType TYPE>
-AIMapper_Error CrosGrallocMapperV5::setStandardMetadata(
-        cros_gralloc_buffer* crosBuffer, typename StandardMetadata<TYPE>::value_type&& value) {
-    int ret = 0;
-    if constexpr (TYPE == StandardMetadataType::BLEND_MODE) {
-        ret = crosBuffer->set_blend_mode(value);
-    }
-    if constexpr (TYPE == StandardMetadataType::CTA861_3) {
-        ret = crosBuffer->set_cta861_3(value);
-    }
-    if constexpr (TYPE == StandardMetadataType::DATASPACE) {
-        ret = crosBuffer->set_dataspace(value);
-    }
-    if constexpr (TYPE == StandardMetadataType::SMPTE2086) {
-        ret = crosBuffer->set_smpte2086(value);
-    }
-    if constexpr (TYPE == StandardMetadataType::SMPTE2094_50) {
-        ret = crosBuffer->set_smpte2094_50(value);
-    }
-
-    if (ret) {
-        return AIMAPPER_ERROR_NO_RESOURCES;
-    }
-
-    // Unsupported metadatas were already filtered before we reached this point
-    return AIMAPPER_ERROR_NONE;
 }
 
 constexpr AIMapper_MetadataTypeDescription describeStandard(StandardMetadataType type,

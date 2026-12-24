@@ -17,6 +17,7 @@
 
 #include "cros_gralloc/cros_gralloc_buffer_metadata.h"
 #include "cros_gralloc/cros_gralloc_driver.h"
+#include "cros_gralloc/mapper_stablec/Metadata.h"
 #include "gbm.h"
 extern "C" {
 #include "drv_helpers.h"
@@ -361,6 +362,69 @@ static void freeHandle(cros_gralloc_driver& drv, const native_handle_t* handle) 
     native_handle_delete(const_cast<native_handle_t*>(handle));
 }
 
+static void metadataCodec(cros_gralloc_buffer* b) {
+    using namespace aidl::android::hardware::graphics::common;
+    using android::hardware::graphics::mapper::StandardMetadata;
+    using Type = StandardMetadataType;
+    auto write = [&]<Type T>(const typename StandardMetadata<T>::value_type& input) {
+        using Codec = typename StandardMetadata<T>::value;
+        constexpr int64_t type = static_cast<int64_t>(T);
+        int32_t size = Codec::encode(input, nullptr, 0);
+        assert(size > 0);
+        std::vector<uint8_t> bytes(size + 1);
+        assert(Codec::encode(input, bytes.data(), size) == size);
+        auto set = [&](size_t n) { return cros_gralloc::setMetadataValue(b, type, bytes.data(), n); };
+        assert(set(size) == AIMAPPER_ERROR_NONE);
+        assert(set(size - 1) == AIMAPPER_ERROR_UNSUPPORTED);
+        assert(set(size + 1) == AIMAPPER_ERROR_UNSUPPORTED);
+        assert(set(SIZE_MAX) == AIMAPPER_ERROR_UNSUPPORTED);
+        bytes[8] ^= 1;
+        assert(set(size) == AIMAPPER_ERROR_UNSUPPORTED);
+        bytes[8] ^= 1;
+        int64_t invalid = INT64_MAX;
+        if constexpr (T == Type::SMPTE2094_50) {
+            memcpy(bytes.data() + size - input->size() - sizeof(invalid), &invalid, sizeof(invalid));
+            assert(set(size) == AIMAPPER_ERROR_UNSUPPORTED);
+        }
+        memcpy(bytes.data(), &invalid, sizeof(invalid));
+        assert(set(size) == AIMAPPER_ERROR_UNSUPPORTED);
+    };
+    for (int32_t value : {281083904, 146866176, 298188800}) {
+        auto ds = static_cast<Dataspace>(value);
+        write.operator()<Type::DATASPACE>(ds);
+        // A bare integer has no standard metadata name or type.
+        assert(cros_gralloc::setMetadataValue(b, static_cast<int64_t>(Type::DATASPACE),
+                                              &value, sizeof(value)) == AIMAPPER_ERROR_UNSUPPORTED);
+        std::optional<Dataspace> result;
+        assert(!b->get_dataspace(&result) && result == ds);
+    }
+    write.operator()<Type::BLEND_MODE>(BlendMode::PREMULTIPLIED);
+    std::optional<BlendMode> blend;
+    assert(!b->get_blend_mode(&blend) && blend == BlendMode::PREMULTIPLIED);
+    Smpte2086 mastering{};
+    mastering.maxLuminance = 1000;
+    Cta861_3 light{};
+    light.maxContentLightLevel = 750;
+    write.operator()<Type::SMPTE2086>(mastering);
+    write.operator()<Type::CTA861_3>(light);
+    std::optional<Smpte2086> smpte;
+    std::optional<Cta861_3> cta;
+    assert(!b->get_smpte2086(&smpte) && smpte && smpte->maxLuminance == 1000);
+    assert(!b->get_cta861_3(&cta) && cta && cta->maxContentLightLevel == 750);
+    std::vector<uint8_t> dynamic(10280, 42);
+    write.operator()<Type::SMPTE2094_50>(dynamic);
+    std::optional<std::vector<uint8_t>> payload;
+    assert(!b->get_smpte2094_50(&payload) && payload == dynamic);
+    for (auto type : {Type::SMPTE2086, Type::CTA861_3, Type::SMPTE2094_50}) {
+        assert(cros_gralloc::setMetadataValue(b, static_cast<int64_t>(type), nullptr, 0) ==
+               AIMAPPER_ERROR_NONE);
+    }
+    assert(!b->get_smpte2086(&smpte) && !smpte);
+    assert(!b->get_cta861_3(&cta) && !cta);
+    assert(!b->get_smpte2094_50(&payload) && !payload);
+    puts("PASS: Stable-C platform codec, BT.709 limited/full, BT.2020 PQ, HDR, clears and bad lengths");
+}
+
 static void gralloc() {
     auto& driver = *cros_gralloc_driver::get_instance();
     int badFence = dup(active->fd);
@@ -422,6 +486,7 @@ static void gralloc() {
         assert(!b->get_client_reserved_region(&region, &size));
         assert(region && size == 73 && !(reinterpret_cast<uintptr_t>(region) % 8));
         memset(region, 42, size);
+        metadataCodec(b);
         assert(!b->set_dataspace(bt709) && !b->set_smpte2094_50(payload));
     });
     driver.with_buffer(copy, [&](auto* b) {

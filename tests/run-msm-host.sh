@@ -28,7 +28,8 @@ for dir in system/core/{libcutils,libsystem,libsync} system/logging/liblog \
            frameworks/native/libs/{arect,nativebase,nativewindow}; do
     includes+=(-isystem "$top/$dir/include")
 done
-for dir in hardware/libhardware/include_all frameworks/native/libs/binder/ndk/include_{cpp,ndk,platform}; do
+for dir in hardware/libhardware/include_all frameworks/native/libs/binder/ndk/include_{cpp,ndk,platform} \
+           hardware/interfaces/graphics/mapper/stable-c/{include,implutils/include}; do
     includes+=(-isystem "$top/$dir")
 done
 wrap=()
