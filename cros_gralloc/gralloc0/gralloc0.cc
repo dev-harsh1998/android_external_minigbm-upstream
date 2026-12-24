@@ -7,7 +7,8 @@
 #include "../../util.h"
 #include "../cros_gralloc_driver.h"
 
-#include <cassert>
+#include <android-base/unique_fd.h>
+#include <atomic>
 #include <cutils/native_handle.h>
 #include <hardware/gralloc.h>
 #include <memory.h>
@@ -20,7 +21,7 @@ struct gralloc0_module {
 	gralloc_module_t base;
 	std::unique_ptr<alloc_device_t> alloc;
 	std::shared_ptr<cros_gralloc_driver> driver;
-	bool initialized;
+	std::atomic<bool> initialized;
 	std::mutex initialization_mutex;
 };
 
@@ -83,8 +84,15 @@ static int gralloc0_alloc(alloc_device_t *dev, int w, int h, int format, int usa
 {
 	int32_t ret;
 	native_handle_t *handle;
-	struct cros_gralloc_buffer_descriptor descriptor;
+	struct cros_gralloc_buffer_descriptor descriptor{};
 	auto mod = (struct gralloc0_module const *)dev->common.module;
+
+	if (!out_handle || !out_stride)
+		return -EINVAL;
+	*out_handle = nullptr;
+	*out_stride = 0;
+	if (w <= 0 || h <= 0)
+		return -EINVAL;
 
 	descriptor.width = w;
 	descriptor.height = h;
@@ -140,7 +148,7 @@ static int gralloc0_close(struct hw_device_t *dev)
 	return 0;
 }
 
-static int gralloc0_init(struct gralloc0_module *mod, bool initialize_alloc)
+static int gralloc0_init(struct gralloc0_module *mod)
 {
 	std::lock_guard<std::mutex> lock(mod->initialization_mutex);
 
@@ -151,15 +159,16 @@ static int gralloc0_init(struct gralloc0_module *mod, bool initialize_alloc)
 	if (!mod->driver)
 		return -ENODEV;
 
-	if (initialize_alloc) {
-		mod->alloc = std::make_unique<alloc_device_t>();
-		mod->alloc->alloc = gralloc0_alloc;
-		mod->alloc->free = gralloc0_free;
-		mod->alloc->common.tag = HARDWARE_DEVICE_TAG;
-		mod->alloc->common.version = 0;
-		mod->alloc->common.module = (hw_module_t *)mod;
-		mod->alloc->common.close = gralloc0_close;
-	}
+	/* registerBuffer may precede open. Publish both objects together. */
+	mod->alloc.reset(new (std::nothrow) alloc_device_t{});
+	if (!mod->alloc)
+		return -ENOMEM;
+	mod->alloc->alloc = gralloc0_alloc;
+	mod->alloc->free = gralloc0_free;
+	mod->alloc->common.tag = HARDWARE_DEVICE_TAG;
+	mod->alloc->common.version = 0;
+	mod->alloc->common.module = (hw_module_t *)mod;
+	mod->alloc->common.close = gralloc0_close;
 
 	mod->initialized = true;
 	return 0;
@@ -170,18 +179,17 @@ static int gralloc0_open(const struct hw_module_t *mod, const char *name, struct
 	auto const_module = reinterpret_cast<const struct gralloc0_module *>(mod);
 	auto module = const_cast<struct gralloc0_module *>(const_module);
 
-	if (module->initialized) {
-		*dev = &module->alloc->common;
-		return 0;
-	}
-
+	if (!name || !dev)
+		return -EINVAL;
+	*dev = nullptr;
 	if (strcmp(name, GRALLOC_HARDWARE_GPU0)) {
 		ALOGE("Incorrect device name - %s.", name);
 		return -EINVAL;
 	}
 
-	if (gralloc0_init(module, true))
-		return -ENODEV;
+	int ret = gralloc0_init(module);
+	if (ret)
+		return ret;
 
 	*dev = &module->alloc->common;
 	return 0;
@@ -198,7 +206,7 @@ static int gralloc0_register_buffer(struct gralloc_module_t const *module, buffe
 	auto mod = const_cast<struct gralloc0_module *>(const_module);
 
 	if (!mod->initialized) {
-		if (gralloc0_init(mod, false))
+		if (gralloc0_init(mod))
 			return -ENODEV;
 	}
 
@@ -213,6 +221,8 @@ static int gralloc0_unregister_buffer(struct gralloc_module_t const *module, buf
 	}
 
 	auto mod = (struct gralloc0_module const *)module;
+	if (!mod->initialized)
+		return -EINVAL;
 	return mod->driver->release(handle);
 }
 
@@ -237,6 +247,8 @@ static int gralloc0_unlock(struct gralloc_module_t const *module, buffer_handle_
 	}
 
 	auto mod = (struct gralloc0_module const *)module;
+	if (!mod->initialized)
+		return -EINVAL;
 	ret = mod->driver->unlock(handle, &fence_fd);
 	if (ret)
 		return ret;
@@ -268,7 +280,7 @@ static int gralloc0_perform(struct gralloc_module_t const *module, int op, ...)
 	uint32_t *out_gralloc_usage;
 
 	if (!mod->initialized) {
-		if (gralloc0_init(mod, false))
+		if (gralloc0_init(mod))
 			return -ENODEV;
 	}
 
@@ -284,6 +296,7 @@ static int gralloc0_perform(struct gralloc_module_t const *module, int op, ...)
 		/* retrieve handles for ops with buffer_handle_t */
 		handle = va_arg(args, buffer_handle_t);
 		if (!handle) {
+			va_end(args);
 			ALOGE("Invalid buffer handle.");
 			return -EINVAL;
 		}
@@ -362,6 +375,7 @@ static int gralloc0_perform(struct gralloc_module_t const *module, int op, ...)
 	case GRALLOC_DRM_GET_BUFFER_COLOR_INFO:
 #ifndef HAS_NO_AIDL_METADATA
 		color_info = va_arg(args, struct cros_gralloc0_buffer_color_info *);
+		ret = -EINVAL;
 		mod->driver->with_buffer(hnd, [&](cros_gralloc_buffer *buffer) {
 			std::optional<aidl::android::hardware::graphics::common::Dataspace> dataspace;
 			ret = buffer->get_dataspace(&dataspace);
@@ -395,7 +409,13 @@ static int gralloc0_lock_async(struct gralloc_module_t const *module, buffer_han
 {
 	int32_t ret;
 	uint32_t map_flags;
-	uint8_t *addr[DRV_MAX_PLANES];
+	android::base::unique_fd fence(fence_fd);
+	uint8_t *addr[DRV_MAX_PLANES] = {};
+	if (!vaddr)
+		return -EINVAL;
+	*vaddr = nullptr;
+	if (l < 0 || t < 0 || w < 0 || h < 0)
+		return -EINVAL;
 	auto const_module = reinterpret_cast<const struct gralloc0_module *>(module);
 	auto mod = const_cast<struct gralloc0_module *>(const_module);
 	struct rectangle rect = { .x = static_cast<uint32_t>(l),
@@ -404,7 +424,7 @@ static int gralloc0_lock_async(struct gralloc_module_t const *module, buffer_han
 				  .height = static_cast<uint32_t>(h) };
 
 	if (!mod->initialized) {
-		if (gralloc0_init(mod, false))
+		if (gralloc0_init(mod))
 			return -ENODEV;
 	}
 
@@ -424,14 +444,10 @@ static int gralloc0_lock_async(struct gralloc_module_t const *module, buffer_han
 		return -EINVAL;
 	}
 
-	assert(l >= 0);
-	assert(t >= 0);
-	assert(w >= 0);
-	assert(h >= 0);
-
 	map_flags = cros_gralloc_convert_map_usage(static_cast<uint64_t>(usage));
-	ret = mod->driver->lock(handle, fence_fd, true, &rect, map_flags, addr);
-	*vaddr = addr[0];
+	ret = mod->driver->lock(handle, fence.get(), false, &rect, map_flags, addr);
+	if (!ret)
+		*vaddr = addr[0];
 	return ret;
 }
 
@@ -440,7 +456,7 @@ static int gralloc0_unlock_async(struct gralloc_module_t const *module, buffer_h
 {
 	auto mod = (struct gralloc0_module const *)module;
 
-	if (!handle) {
+	if (!handle || !fence_fd || !mod->initialized) {
 		ALOGE("Invalid buffer handle.");
 		return -EINVAL;
 	}
@@ -458,6 +474,10 @@ static int gralloc0_lock_async_ycbcr(struct gralloc_module_t const *module, buff
 	uint32_t offsets[DRV_MAX_PLANES] = { 0, 0, 0, 0 };
 	uint64_t format_modifier = 0;
 	uint8_t *addr[DRV_MAX_PLANES] = { nullptr, nullptr, nullptr, nullptr };
+	android::base::unique_fd fence(fence_fd);
+	if (!ycbcr || l < 0 || t < 0 || w < 0 || h < 0)
+		return -EINVAL;
+	*ycbcr = {};
 	auto const_module = reinterpret_cast<const struct gralloc0_module *>(module);
 	auto mod = const_cast<struct gralloc0_module *>(const_module);
 	struct rectangle rect = { .x = static_cast<uint32_t>(l),
@@ -466,7 +486,7 @@ static int gralloc0_lock_async_ycbcr(struct gralloc_module_t const *module, buff
 				  .height = static_cast<uint32_t>(h) };
 
 	if (!mod->initialized) {
-		if (gralloc0_init(mod, false))
+		if (gralloc0_init(mod))
 			return -ENODEV;
 	}
 
@@ -487,20 +507,17 @@ static int gralloc0_lock_async_ycbcr(struct gralloc_module_t const *module, buff
 		return -EINVAL;
 	}
 
-	assert(l >= 0);
-	assert(t >= 0);
-	assert(w >= 0);
-	assert(h >= 0);
-
 	map_flags = cros_gralloc_convert_map_usage(static_cast<uint64_t>(usage));
-	ret = mod->driver->lock(handle, fence_fd, true, &rect, map_flags, addr);
+	ret = mod->driver->lock(handle, fence.get(), false, &rect, map_flags, addr);
 	if (ret)
 		return ret;
 
 	if (!map_flags) {
 		ret = mod->driver->resource_info(handle, strides, offsets, &format_modifier);
-		if (ret)
+		if (ret) {
+			module->unlock(module, handle);
 			return ret;
+		}
 
 		for (uint32_t plane = 0; plane < DRV_MAX_PLANES; plane++)
 			addr[plane] =

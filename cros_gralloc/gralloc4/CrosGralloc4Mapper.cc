@@ -143,49 +143,18 @@ Return<Error> CrosGralloc4Mapper::validateBufferSize(void* rawHandle,
     }
 
     native_handle_t* bufferHandle = reinterpret_cast<native_handle_t*>(rawHandle);
-    if (!mDriver->with_buffer(bufferHandle, [](cros_gralloc_buffer*) {})) {
-        ALOGE("Failed to validateBufferSize. Empty handle.");
-        return Error::BAD_BUFFER;
-    }
-
-    cros_gralloc_handle_t crosHandle = cros_gralloc_convert_handle(bufferHandle);
-    if (!crosHandle) {
-        ALOGE("Failed to validateBufferSize. Invalid handle.");
-        return Error::BAD_BUFFER;
-    }
-
-    PixelFormat crosHandleFormat = static_cast<PixelFormat>(crosHandle->droid_format);
-    if (descriptor.format != crosHandleFormat) {
-        ALOGE("Failed to validateBufferSize. Format mismatch.");
-        return Error::BAD_BUFFER;
-    }
-
-    if (descriptor.layerCount != 1) return Error::BAD_VALUE;
-    if (descriptor.width != crosHandle->width) {
-        ALOGE("Failed to validateBufferSize. Width mismatch (%d vs %d).", descriptor.width,
-              crosHandle->width);
-        return Error::BAD_VALUE;
-    }
-
-    if (descriptor.height != crosHandle->height) {
-        ALOGE("Failed to validateBufferSize. Height mismatch (%d vs %d).", descriptor.height,
-              crosHandle->height);
-        return Error::BAD_VALUE;
-    }
-
-    if (crosHandle->droid_format == HAL_PIXEL_FORMAT_BLOB) {
-        if (stride > crosHandle->pixel_stride) {
-            ALOGE("Failed to validateBufferSize. Oversized stride (%d vs %d).", stride,
-                  crosHandle->pixel_stride);
-            return Error::BAD_VALUE;
-        }
-    } else if (stride != crosHandle->pixel_stride) {
-        ALOGE("Failed to validateBufferSize. Stride mismatch (%d vs %d).", stride,
-              crosHandle->pixel_stride);
-        return Error::BAD_VALUE;
-    }
-
-    return Error::NONE;
+    Error status = Error::BAD_BUFFER;
+    mDriver->with_buffer(bufferHandle, [&](const cros_gralloc_buffer* buffer) {
+        if (descriptor.format != static_cast<PixelFormat>(buffer->get_android_format())) return;
+        const auto actualStride = buffer->get_pixel_stride();
+        const bool blob = buffer->get_android_format() == HAL_PIXEL_FORMAT_BLOB;
+        status = descriptor.layerCount == 1 && descriptor.width == buffer->get_width() &&
+                         descriptor.height == buffer->get_height() &&
+                         (blob ? stride <= actualStride : stride == actualStride)
+                 ? Error::NONE
+                 : Error::BAD_VALUE;
+    });
+    return status;
 }
 
 Return<void> CrosGralloc4Mapper::getTransportSize(void* rawHandle, getTransportSize_cb hidlCb) {
@@ -239,13 +208,6 @@ Return<void> CrosGralloc4Mapper::lock(void* rawBuffer, uint64_t cpuUsage, const 
         return Void();
     }
 
-    cros_gralloc_handle_t crosHandle = cros_gralloc_convert_handle(bufferHandle);
-    if (crosHandle == nullptr) {
-        ALOGE("Failed to lock. Invalid handle.");
-        hidlCb(Error::BAD_VALUE, nullptr);
-        return Void();
-    }
-
     if (region.left < 0) {
         ALOGE("Failed to lock. Invalid region: negative left value %d.", region.left);
         hidlCb(Error::BAD_VALUE, nullptr);
@@ -270,29 +232,10 @@ Return<void> CrosGralloc4Mapper::lock(void* rawBuffer, uint64_t cpuUsage, const 
         return Void();
     }
 
-    if (region.left > crosHandle->width || region.width > crosHandle->width - region.left) {
-        ALOGE("Failed to lock. Invalid region: width greater than buffer width (%d vs %d).",
-              region.width, crosHandle->width);
-        hidlCb(Error::BAD_VALUE, nullptr);
-        return Void();
-    }
-
-    if (region.top > crosHandle->height || region.height > crosHandle->height - region.top) {
-        ALOGE("Failed to lock. Invalid region: height greater than buffer height (%d vs %d).",
-              region.height, crosHandle->height);
-        hidlCb(Error::BAD_VALUE, nullptr);
-        return Void();
-    }
-
+    // The registered buffer expands the all-zero rectangle and checks bounds under lock.
     struct rectangle rect = {static_cast<uint32_t>(region.left), static_cast<uint32_t>(region.top),
                              static_cast<uint32_t>(region.width),
                              static_cast<uint32_t>(region.height)};
-
-    // An access region of all zeros means the entire buffer.
-    if (rect.x == 0 && rect.y == 0 && rect.width == 0 && rect.height == 0) {
-        rect.width = crosHandle->width;
-        rect.height = crosHandle->height;
-    }
 
     int acquireFenceFd = -1;
     ret = convertToFenceFd(acquireFence, &acquireFenceFd);
@@ -306,7 +249,9 @@ Return<void> CrosGralloc4Mapper::lock(void* rawBuffer, uint64_t cpuUsage, const 
     ret = mDriver->lock(bufferHandle, acquireFenceFd, /*close_acquire_fence=*/false, &rect,
                         mapUsage, addr);
     if (ret) {
-        hidlCb(Error::BAD_VALUE, nullptr);
+        hidlCb(ret == -ENOENT ? Error::BAD_BUFFER
+                             : (ret == -EINVAL ? Error::BAD_VALUE : Error::NO_RESOURCES),
+               nullptr);
         return Void();
     }
 
@@ -430,15 +375,8 @@ Return<void> CrosGralloc4Mapper::get(void* rawHandle, const MetadataType& metada
         return Void();
     }
 
-    cros_gralloc_handle_t crosHandle = cros_gralloc_convert_handle(bufferHandle);
-    if (!crosHandle) {
-        ALOGE("Failed to get. Invalid handle.");
-        hidlCb(Error::BAD_BUFFER, encodedMetadata);
-        return Void();
-    }
-
     Error status = Error::BAD_BUFFER;
-    mDriver->with_buffer(crosHandle, [&](cros_gralloc_buffer* crosBuffer) {
+    mDriver->with_buffer(bufferHandle, [&](cros_gralloc_buffer* crosBuffer) {
         get(crosBuffer, metadataType, [&](Error error, const hidl_vec<uint8_t>& data) {
             status = error;
             encodedMetadata = data;
@@ -624,12 +562,6 @@ Return<Error> CrosGralloc4Mapper::set(void* rawHandle, const MetadataType& metad
         return Error::BAD_BUFFER;
     }
 
-    cros_gralloc_handle_t crosHandle = cros_gralloc_convert_handle(bufferHandle);
-    if (!crosHandle) {
-        ALOGE("Failed to set. Invalid handle.");
-        return Error::BAD_BUFFER;
-    }
-
     if (metadataType == android::gralloc4::MetadataType_BufferId) {
         return Error::BAD_VALUE;
     } else if (metadataType == android::gralloc4::MetadataType_Name) {
@@ -654,7 +586,7 @@ Return<Error> CrosGralloc4Mapper::set(void* rawHandle, const MetadataType& metad
     }
 
     Error error = Error::BAD_BUFFER;
-    mDriver->with_buffer(crosHandle, [&, this](cros_gralloc_buffer* crosBuffer) {
+    mDriver->with_buffer(bufferHandle, [&, this](cros_gralloc_buffer* crosBuffer) {
         error = set(crosBuffer, metadataType, encodedMetadata);
     });
 
@@ -1013,15 +945,8 @@ Return<void> CrosGralloc4Mapper::dumpBuffer(void* rawHandle, dumpBuffer_cb hidlC
         return Void();
     }
 
-    cros_gralloc_handle_t crosHandle = cros_gralloc_convert_handle(bufferHandle);
-    if (!crosHandle) {
-        ALOGE("Failed to dumpBuffer. Invalid handle.");
-        hidlCb(Error::BAD_BUFFER, bufferDump);
-        return Void();
-    }
-
     Error status = Error::BAD_BUFFER;
-    mDriver->with_buffer(crosHandle, [&](cros_gralloc_buffer* crosBuffer) {
+    mDriver->with_buffer(bufferHandle, [&](cros_gralloc_buffer* crosBuffer) {
         dumpBuffer(crosBuffer, [&](Error error, const BufferDump& dump) {
             status = error;
             bufferDump = dump;
@@ -1152,34 +1077,15 @@ Return<void> CrosGralloc4Mapper::getReservedRegion(void* rawHandle, getReservedR
         return Void();
     }
 
-    cros_gralloc_handle_t crosHandle = cros_gralloc_convert_handle(bufferHandle);
-    if (!crosHandle) {
-        ALOGE("Failed to getReservedRegion. Invalid handle.");
-        hidlCb(Error::BAD_BUFFER, nullptr, 0);
-        return Void();
-    }
-
     void* reservedRegionAddr = nullptr;
     uint64_t reservedRegionSize = 0;
 
     Error error = Error::BAD_BUFFER;
-    mDriver->with_buffer(crosHandle, [&](cros_gralloc_buffer* crosBuffer) {
-        error = Error::NONE;
-        int ret = crosBuffer->get_client_reserved_region(&reservedRegionAddr, &reservedRegionSize);
-        if (ret) {
-            reservedRegionAddr = nullptr;
-            reservedRegionSize = 0;
-            error = Error::NO_RESOURCES;
-        }
+    mDriver->with_buffer(bufferHandle, [&](cros_gralloc_buffer* crosBuffer) {
+        if (!crosBuffer->get_client_reserved_region(&reservedRegionAddr, &reservedRegionSize))
+            error = Error::NONE;
     });
-
-    if (error != Error::NONE) {
-        ALOGE("Failed to getReservedRegion.");
-        hidlCb(Error::BAD_BUFFER, nullptr, 0);
-        return Void();
-    }
-
-    hidlCb(Error::NONE, reservedRegionAddr, reservedRegionSize);
+    hidlCb(error, reservedRegionAddr, reservedRegionSize);
     return Void();
 }
 

@@ -211,6 +211,7 @@ cc_defaults {
     name: "minigbm_cros_gralloc0_defaults_upstream",
 
     defaults: ["minigbm_cros_gralloc_defaults_upstream"],
+    header_libs: ["libbase_headers"],
     relative_install_path: "hw",
 
     srcs: [":minigbm_gralloc0_files_upstream"],
