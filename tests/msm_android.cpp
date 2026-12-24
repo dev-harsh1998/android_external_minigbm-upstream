@@ -23,6 +23,7 @@
 #include <string.h>
 #include <ui/GraphicBufferMapper.h>
 #include <unistd.h>
+#include <vndk/hardware_buffer.h>
 
 namespace {
 using namespace aidl::android::hardware::graphics::allocator;
@@ -238,6 +239,33 @@ TEST_F(MsmMapper, FlushWriteUnlockRelock) {
     EXPECT_EQ(static_cast<uint8_t*>(data)[491520], 71);
     ASSERT_EQ(mapper->v5.unlock(second, &fence), AIMAPPER_ERROR_NONE);
     if (fence >= 0) close(fence);
+}
+
+TEST_F(MsmMapper, VulkanBufferExportUsage) {
+    // Use the same framework entry point and one-row BLOB as vk_alloc_ahardware_buffer.
+    constexpr uint64_t gpu = AHARDWAREBUFFER_USAGE_GPU_DATA_BUFFER;
+    constexpr uint64_t cpu =
+            AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN | AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN;
+    for (uint64_t usage : {gpu, gpu | cpu}) {
+        SCOPED_TRACE(usage);
+        AHardwareBuffer_Desc desc{};
+        desc.width = 65536;
+        desc.height = desc.layers = 1;
+        desc.format = AHARDWAREBUFFER_FORMAT_BLOB;
+        desc.usage = usage;
+        ASSERT_TRUE(AHardwareBuffer_isSupported(&desc));
+        AHardwareBuffer* buffer = nullptr;
+        ASSERT_EQ(AHardwareBuffer_allocate(&desc, &buffer), 0);
+        auto release = android::base::make_scope_guard([&] { AHardwareBuffer_release(buffer); });
+        const auto* handle = AHardwareBuffer_getNativeHandle(buffer);
+        ASSERT_NE(handle, nullptr);
+        buffer_handle_t imported = nullptr;
+        ASSERT_EQ(mapper->v5.importBuffer(handle, &imported), AIMAPPER_ERROR_NONE);
+        EXPECT_EQ(get<Type::PIXEL_FORMAT_FOURCC>(imported), DRM_FORMAT_R8);
+        EXPECT_EQ(get<Type::PIXEL_FORMAT_MODIFIER>(imported), DRM_FORMAT_MOD_LINEAR);
+        EXPECT_EQ(get<Type::STRIDE>(imported), desc.width);
+        EXPECT_EQ(mapper->v5.freeBuffer(imported), AIMAPPER_ERROR_NONE);
+    }
 }
 
 TEST_F(MsmMapper, CachedBlobOverlappingLocks) {

@@ -2,6 +2,7 @@
  * Use of this source code is governed by a BSD-style license that can be
  * found in the LICENSE file.
  */
+#include <aidl/android/hardware/graphics/common/BufferUsage.h>
 #include <assert.h>
 #include <dirent.h>
 #include <fcntl.h>
@@ -282,7 +283,8 @@ static void cachedBuffers() {
 
     probe = {};
     const auto bytes = 2 * sysconf(_SC_PAGESIZE) + 1;
-    b = drv_bo_create(drv, bytes, 1, DRM_FORMAT_R8, BO_USE_SW_READ_OFTEN);
+    b = drv_bo_create(drv, bytes, 1, DRM_FORMAT_R8,
+                      BO_USE_GPU_DATA_BUFFER | BO_USE_SW_READ_OFTEN | BO_USE_SW_WRITE_OFTEN);
     assert(b && probe.length == static_cast<size_t>(bytes + 63) && probe.cleans == 1);
     drv_bo_destroy(b);
     probe = {};
@@ -726,9 +728,44 @@ static void gralloc() {
     assert(!live && fdCount() == before);
     d.droid_format = HAL_PIXEL_FORMAT_BLOB;
     d.drm_format = cros_gralloc_convert_format(d.droid_format);
-    d.width = 65536;
+    assert(d.drm_format == DRM_FORMAT_R8);
+    // Mesa's vk_alloc_ahardware_buffer exports VkBuffer memory as a one-row
+    // BLOB. Exercise both the GPU-only request and Mesa's CPU-visible variant.
+    constexpr uint64_t gpuData = static_cast<uint64_t>(BufferUsage::GPU_DATA_BUFFER);
+    constexpr uint64_t cpu = GRALLOC_USAGE_SW_READ_OFTEN | GRALLOC_USAGE_SW_WRITE_OFTEN;
+    d.width = 65537;
     d.height = 1;
-    d.droid_usage = GRALLOC_USAGE_SW_WRITE_OFTEN | GRALLOC_USAGE_SW_READ_OFTEN;
+    for (uint64_t usage : {gpuData, gpuData | cpu}) {
+        d.droid_usage = usage;
+        d.use_flags = cros_gralloc_convert_usage(usage);
+        assert((d.use_flags & BO_USE_GPU_DATA_BUFFER) && driver.is_supported(&d));
+        auto invalid = d;
+        invalid.height = 2;
+        assert(!driver.is_supported(&invalid));
+        assert(!driver.allocate(&d, &handle));
+        auto* blob = cros_gralloc_convert_handle(handle);
+        assert(blob && blob->num_planes == 1 && blob->numFds == 2);
+        assert(blob->format == DRM_FORMAT_R8 && blob->format_modifier == DRM_FORMAT_MOD_LINEAR);
+        assert(blob->strides[0] == 65600 && blob->sizes[0] == 65600);
+        assert(blob->use_flags & BO_USE_GPU_DATA_BUFFER);
+        auto* imported = native_handle_clone(handle);
+        assert(imported && !driver.retain(imported));
+        freeHandle(driver, handle);
+        if (usage == gpuData) {
+            assert(lock(imported, BO_MAP_READ) == -EINVAL);
+        } else {
+            assert(!lock(imported, BO_MAP_WRITE));
+            addr[0][d.width - 1] = 0xa5;
+            assert(!driver.unlock(imported, &fence));
+            assert(!lock(imported, BO_MAP_READ) && addr[0][d.width - 1] == 0xa5);
+            assert(!driver.unlock(imported, &fence));
+        }
+        freeHandle(driver, imported);
+        assert(!live && fdCount() == before);
+    }
+    puts("PASS: linear R8 BLOB allocation and reimport for GPU_DATA_BUFFER and Mesa Vulkan usages");
+    d.width = 65536;
+    d.droid_usage = cpu;
     d.use_flags = cros_gralloc_convert_usage(d.droid_usage);
     assert(!driver.allocate(&d, &handle));
     for (int i = 0; i < 50; ++i) {
