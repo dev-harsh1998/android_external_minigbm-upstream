@@ -17,6 +17,7 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <unistd.h>
 #include <xf86drm.h>
 
 #include "drv_helpers.h"
@@ -347,19 +348,22 @@ static int msm_init(struct driver *drv)
  * Buffers that the CPU reads often (e.g. software video encoders reading the
  * output of SurfaceFlinger) must be cached: reads from write-combined
  * mappings are uncached and several orders of magnitude slower.  The msm
- * kernel driver does no cache maintenance for MSM_BO_CACHED objects on
- * non-coherent GPUs, so msm_bo_invalidate/msm_bo_flush do it from userspace.
+ * kernel only syncs new WC pages. Plain MSM_BO_CACHED mappings need both
+ * an initial clean before export and cache maintenance at CPU access time.
  */
 static bool msm_use_cached(uint64_t use_flags)
 {
-#if defined(__aarch64__)
+#if defined(__aarch64__) || defined(MSM_MOCK_CACHE)
 	return !!(use_flags & BO_USE_SW_READ_OFTEN);
 #else
 	return false;
 #endif
 }
 
-#if defined(__aarch64__)
+#if defined(MSM_MOCK_CACHE)
+/* The host test substitutes only the architecture-specific operation. */
+extern void msm_cache_range(void *ptr, size_t length);
+#elif defined(__aarch64__)
 static void msm_cache_range(void *ptr, size_t length)
 {
 	uint64_t ctr, line;
@@ -375,59 +379,81 @@ static void msm_cache_range(void *ptr, size_t length)
 	__asm__ volatile("dsb ish" ::: "memory");
 	for (; addr < end; addr += line)
 		__asm__ volatile("dc civac, %0" ::"r"(addr) : "memory");
-	__asm__ volatile("dsb ish" ::: "memory");
-}
-
-static int msm_cache_op(struct mapping *mapping)
-{
-	msm_cache_range(mapping->vma->addr, mapping->vma->length);
-	return 0;
-}
-
-static void msm_clean_new_bo(struct bo *bo, uint32_t handle, uint64_t size)
-{
-	struct drm_msm_gem_info req = { 0 };
-	uint8_t *ptr;
-	uint64_t off;
-
-	req.handle = handle;
-	if (drmIoctl(bo->drv->fd, DRM_IOCTL_MSM_GEM_INFO, &req))
-		return;
-
-	ptr = mmap(0, size, PROT_READ, MAP_SHARED, bo->drv->fd, req.offset);
-	if (ptr == MAP_FAILED)
-		return;
-
-	for (off = 0; off < size; off += 4096)
-		(void)*(volatile uint8_t *)(ptr + off);
-	msm_cache_range(ptr, size);
-	munmap(ptr, size);
+	/* Complete the clean before handing memory to a non-coherent device. */
+	__asm__ volatile("dsb sy" ::: "memory");
 }
 #else
-static int msm_cache_op(struct mapping *mapping)
-{
-	return 0;
-}
-
-static void msm_clean_new_bo(struct bo *bo, uint32_t handle, uint64_t size)
+static void msm_cache_range(void *ptr, size_t length)
 {
 }
 #endif
 
+static void *msm_bo_map(struct bo *bo, struct vma *vma, uint32_t map_flags)
+{
+	struct drm_msm_gem_info req = { 0 };
+
+	if (bo->meta.format_modifier || !bo->meta.total_size) {
+		errno = EINVAL;
+		return MAP_FAILED;
+	}
+
+	req.handle = bo->handle.u32;
+	if (drmIoctl(bo->drv->fd, DRM_IOCTL_MSM_GEM_INFO, &req)) {
+		int error = errno ? errno : EIO;
+		drv_loge("DRM_IOCTL_MSM_GEM_INFO failed with %s\n", strerror(error));
+		errno = error;
+		return MAP_FAILED;
+	}
+	/* MSM can return zero when creation of the GEM mmap offset failed. */
+	if (!req.offset) {
+		errno = EIO;
+		return MAP_FAILED;
+	}
+
+	vma->length = bo->meta.total_size;
+	return mmap(NULL, vma->length, drv_get_prot(map_flags), MAP_SHARED, bo->drv->fd, req.offset);
+}
+
+static int msm_clean_new_bo(struct bo *bo)
+{
+	struct vma vma = { 0 };
+	long page_size = sysconf(_SC_PAGESIZE);
+
+	if (page_size <= 0)
+		return -EINVAL;
+
+	/* The BO is still private. Avoid the mapping cache and its CPU lock hooks.
+	 * Fault in every page before the clean: shmem zeroes new pages through the
+	 * cached linear map and those dirty lines could overwrite the first GPU draw. */
+	vma.addr = msm_bo_map(bo, &vma, BO_MAP_READ);
+	if (vma.addr == MAP_FAILED)
+		return errno ? -errno : -EIO;
+
+	const volatile uint8_t *ptr = vma.addr;
+	for (size_t off = 0; off < vma.length; off += (size_t)page_size)
+		(void)ptr[off];
+	msm_cache_range(vma.addr, vma.length);
+	if (drv_bo_munmap(bo, &vma))
+		return errno ? -errno : -EIO;
+
+	return 0;
+}
+
 static int msm_bo_invalidate(struct bo *bo, struct mapping *mapping)
 {
-	if (!msm_use_cached(bo->meta.use_flags))
-		return 0;
-	return msm_cache_op(mapping);
+	if (bo->meta.cached)
+		msm_cache_range(mapping->vma->addr, mapping->vma->length);
+	return 0;
 }
 
 static int msm_bo_flush(struct bo *bo, struct mapping *mapping)
 {
-	if (msm_use_cached(bo->meta.use_flags))
-		return msm_cache_op(mapping);
+	if (bo->meta.cached)
+		msm_cache_range(mapping->vma->addr, mapping->vma->length);
+	else
+		/* Order write-combined stores without invalidating the locked pointer. */
+		__atomic_thread_fence(__ATOMIC_SEQ_CST);
 
-	/* Order write-combined stores without invalidating the locked pointer. */
-	__atomic_thread_fence(__ATOMIC_SEQ_CST);
 	return 0;
 }
 
@@ -463,8 +489,15 @@ static int msm_create_from_metadata(struct bo *bo)
 
 	bo->handle.u32 = req.handle;
 
-	if (bo->meta.cached)
-		msm_clean_new_bo(bo, req.handle, req.size);
+	if (bo->meta.cached) {
+		ret = msm_clean_new_bo(bo);
+		if (ret) {
+			/* Creation failed before registration, so the backend owns the handle. */
+			drv_loge("Failed to clean new cached MSM buffer: %s\n", strerror(-ret));
+			drv_gem_bo_destroy(bo);
+			return ret;
+		}
+	}
 
 	return 0;
 }
@@ -518,26 +551,6 @@ static int msm_bo_import(struct bo *bo, struct drv_import_fd_data *data)
 	}
 	bo->meta.cached = msm_use_cached(data->use_flags);
 	return drv_prime_bo_import(bo, data);
-}
-
-static void *msm_bo_map(struct bo *bo, struct vma *vma, uint32_t map_flags)
-{
-	int ret;
-	struct drm_msm_gem_info req = { 0 };
-
-	if (bo->meta.format_modifier)
-		return MAP_FAILED;
-
-	req.handle = bo->handle.u32;
-	ret = drmIoctl(bo->drv->fd, DRM_IOCTL_MSM_GEM_INFO, &req);
-	if (ret) {
-		drv_loge("DRM_IOCLT_MSM_GEM_INFO failed with %s\n", strerror(errno));
-		return MAP_FAILED;
-	}
-	vma->length = bo->meta.total_size;
-
-	return mmap(0, bo->meta.total_size, drv_get_prot(map_flags), MAP_SHARED, bo->drv->fd,
-		    req.offset);
 }
 
 const struct backend backend_msm = {
