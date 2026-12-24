@@ -4,6 +4,8 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 top=${ANDROID_BUILD_TOP:?Set ANDROID_BUILD_TOP to the Android source root}
+runs=${MSM_HOST_RUNS:-1}
+[[ $runs =~ ^[1-9][0-9]{0,3}$ ]] || { echo "MSM_HOST_RUNS must be 1..9999" >&2; exit 2; }
 host=${ANDROID_HOST_OUT:-$top/out/host/linux-x86}
 gen=${OUT_DIR:-$top/out}/soong/.intermediates/hardware/interfaces/graphics/common/aidl
 [[ $gen = /* ]] || gen="$top/$gen"
@@ -38,8 +40,13 @@ for symbol in drv_create drmIoctl drmPrimeHandleToFD drmHashInsert drv_array_app
     wrap+=("-Wl,--wrap=$symbol")
 done
 lld=$(ls -d "$top"/prebuilts/clang/host/linux-x86/clang-r*/bin/ld.lld | sort -V | tail -1)
-"${CXX_HOST:-clang++}" "${flags[@]}" --ld-path="$lld" -std=c++20 -fno-operator-names "${includes[@]}" \
+# Clang 14's ASan runtime can crash during startup with randomized PIE placement
+# on Linux. Use a fixed link address only for this temporary host executable.
+"${CXX_HOST:-clang++}" "${flags[@]}" --ld-path="$lld" -no-pie -std=c++20 -fno-operator-names "${includes[@]}" \
     cros_gralloc/cros_gralloc_{driver,buffer,helpers}.cc tests/msm_host.cc "$tmp"/*.o \
     "${wrap[@]}" -pthread -ldl -l:libdrm.so.2 -L"$host/lib64" -lcutils -llog \
     -Wl,-rpath,"$host/lib64" -o "$tmp/msm_host"
-ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=print_stacktrace=1 "$tmp/msm_host"
+for ((i = 1; i <= runs; i++)); do
+    echo "MSM host run $i/$runs"
+    ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=print_stacktrace=1 "$tmp/msm_host"
+done
