@@ -216,12 +216,8 @@ static void msm_add_ubwc_combinations(struct driver *drv, const uint32_t *format
 				      uint64_t use_flags)
 {
 	for (uint32_t i = 0; i < num_formats; i++) {
-		if (is_ubwc_fmt(formats[i])) {
-			struct combination combo = { .format = formats[i],
-						     .metadata = *metadata,
-						     .use_flags = use_flags };
-			drv_array_append(drv->combos, &combo);
-		}
+		if (is_ubwc_fmt(formats[i]))
+			drv_add_combination(drv, formats[i], metadata, use_flags);
 	}
 }
 
@@ -456,6 +452,8 @@ static int msm_bo_import(struct bo *bo, struct drv_import_fd_data *data)
 			    expected.meta.sizes[p] != data->plane_sizes[p])
 				return -EINVAL;
 		}
+		/* Preserve allocator padding, even if the kernel rounded to a larger page. */
+		bo->meta = expected.meta;
 	}
 	bo->meta.cached = msm_use_cached(data->use_flags);
 	return drv_prime_bo_import(bo, data);

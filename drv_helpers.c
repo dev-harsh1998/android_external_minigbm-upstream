@@ -462,31 +462,22 @@ int drv_gem_bo_destroy(struct bo *bo)
 
 int drv_prime_bo_import(struct bo *bo, struct drv_import_fd_data *data)
 {
-	int ret;
-	size_t plane;
-	struct drm_prime_handle prime_handle;
-
-	for (plane = 0; plane < bo->meta.num_planes; plane++) {
-		memset(&prime_handle, 0, sizeof(prime_handle));
-		prime_handle.fd = data->fds[plane];
-
-		ret = drmIoctl(bo->drv->fd, DRM_IOCTL_PRIME_FD_TO_HANDLE, &prime_handle);
-
-		if (plane > 0 && !ret && bo->handle.u32 != prime_handle.handle) {
-			drv_gem_close(bo->drv, prime_handle.handle);
-			ret = -1;
-			errno = EINVAL;
-		}
-
-		if (ret) {
-			drv_loge("DRM_IOCTL_PRIME_FD_TO_HANDLE failed (fd=%u)\n", prime_handle.fd);
-			if (plane > 0)
-				drv_gem_close(bo->drv, bo->handle.u32);
-			return -errno;
-		}
-
-		bo->handle.u32 = prime_handle.handle;
+	/* PRIME reuses GEM handles in a DRM file. Reject mismatched planes before
+	 * importing anything: closing a partially imported handle could invalidate
+	 * another live buffer. */
+	struct stat first;
+	if (fstat(data->fds[0], &first))
+		return -errno;
+	for (size_t plane = 1; plane < bo->meta.num_planes; plane++) {
+		struct stat current;
+		if (fstat(data->fds[plane], &current) || current.st_dev != first.st_dev ||
+		    current.st_ino != first.st_ino)
+			return -EINVAL;
 	}
+	struct drm_prime_handle prime_handle = { .fd = data->fds[0] };
+	if (drmIoctl(bo->drv->fd, DRM_IOCTL_PRIME_FD_TO_HANDLE, &prime_handle))
+		return errno ? -errno : -EIO;
+	bo->handle.u32 = prime_handle.handle;
 	bo->meta.tiling = data->tiling;
 
 	return 0;
@@ -502,10 +493,12 @@ int drv_prime_bo_export(struct bo *bo, size_t plane)
 	if (ret)
 		ret = drmPrimeHandleToFD(bo->drv->fd, bo->handle.u32, DRM_CLOEXEC, &fd);
 
-	if (ret)
-		drv_loge("Failed to get plane fd: %s\n", strerror(errno));
-
-	return (ret) ? ret : fd;
+	if (ret) {
+		int error = errno ? errno : EIO;
+		drv_loge("Failed to get plane fd: %s\n", strerror(error));
+		return -error;
+	}
+	return fd;
 }
 
 void *drv_dumb_bo_map(struct bo *bo, struct vma *vma, uint32_t map_flags)
@@ -552,7 +545,8 @@ void drv_add_combination(struct driver *drv, const uint32_t format,
 				     .metadata = *metadata,
 				     .use_flags = use_flags };
 
-	drv_array_append(drv->combos, &combo);
+	if (!drv_array_append(drv->combos, &combo))
+		drv->combination_error = true;
 }
 
 void drv_add_combinations(struct driver *drv, const uint32_t *formats, uint32_t num_formats,
@@ -653,7 +647,7 @@ void drv_resolve_format_and_use_flags_helper(struct driver *drv, uint32_t format
 	}
 }
 
-uint32_t drv_get_inode(int dmabuf_fd)
+unsigned long drv_get_inode(int dmabuf_fd)
 {
 	struct stat sb = { 0 };
 	int ret = 0;

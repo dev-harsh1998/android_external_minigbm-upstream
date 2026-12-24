@@ -42,6 +42,7 @@ static int dma_heap_bo_compute_metadata(struct bo *bo, uint32_t width, uint32_t 
 		return -EINVAL;
 
 	bo->meta.sizes[0] = bo->meta.width;
+	bo->meta.strides[0] = bo->meta.width;
 	bo->meta.total_size = bo->meta.width;
 
 	return 0;
@@ -79,7 +80,7 @@ static int dma_heap_bo_import(struct bo *bo, struct drv_import_fd_data *data)
 	if (data->fds[0] < 0 || data->offsets[0])
 		return -EINVAL;
 
-	fd = dup(data->fds[0]);
+	fd = fcntl(data->fds[0], F_DUPFD_CLOEXEC, 0);
 	if (fd < 0)
 		return -errno;
 
@@ -90,7 +91,7 @@ static int dma_heap_bo_import(struct bo *bo, struct drv_import_fd_data *data)
 
 static int dma_heap_bo_export(struct bo *bo, size_t plane)
 {
-	const int fd = dup(bo->handle.fd);
+	const int fd = fcntl(bo->handle.fd, F_DUPFD_CLOEXEC, 0);
 	return fd >= 0 ? fd : -errno;
 }
 
@@ -158,7 +159,7 @@ const struct backend backend_dma_heap = {
 	.init = dma_heap_init,
 	.bo_compute_metadata = dma_heap_bo_compute_metadata,
 	.bo_create_from_metadata = dma_heap_bo_create_from_metadata,
-	.bo_destroy = dma_heap_bo_destroy,
+	.bo_release = dma_heap_bo_destroy,
 	.bo_import = dma_heap_bo_import,
 	.bo_export = dma_heap_bo_export,
 	.bo_map = dma_heap_bo_map,

@@ -40,6 +40,8 @@ extern "C" {
 #include <iterator>
 #include <linux/dma-buf.h>
 #include <log/log.h>
+#include <memory>
+#include <new>
 #include <stdlib.h>
 #include <string.h>
 #include <string>
@@ -466,17 +468,25 @@ int gbm_mesa_bo_create(struct bo *bo, uint32_t width, uint32_t height, uint32_t 
 	drv_logv("Allocated: %dx%d, stride: %d, map_stride: %d", width, height,
 		 alloc_args.out_stride, alloc_args.out_map_stride);
 
-	auto priv = new GbmMesaBoPriv();
-	bo->inode = drv_get_inode(alloc_args.out_fd);
-	for (size_t plane = 0; plane < bo->meta.num_planes; plane++) {
-		priv->fds[plane] = UniqueFd(alloc_args.out_fd);
+	UniqueFd allocation(alloc_args.out_fd);
+	auto priv = std::unique_ptr<GbmMesaBoPriv>(new (std::nothrow) GbmMesaBoPriv());
+	if (!priv)
+		return -ENOMEM;
+	bo->inode = drv_get_inode(allocation.Get());
+	if (!bo->inode)
+		return -EINVAL;
+	priv->fds[0] = std::move(allocation);
+	for (size_t plane = 1; plane < bo->meta.num_planes; plane++) {
+		priv->fds[plane] = UniqueFd(fcntl(priv->fds[0].Get(), F_DUPFD_CLOEXEC, 0));
+		if (!priv->fds[plane])
+			return -errno;
 	}
 
 	priv->map_stride = alloc_args.out_map_stride;
 	bo->meta.format_modifier = alloc_args.out_modifier;
 
-	bo->priv = priv;
 	priv->drv = drv;
+	bo->priv = priv.release();
 
 	return 0;
 }
@@ -487,21 +497,30 @@ int gbm_mesa_bo_import(struct bo *bo, struct drv_import_fd_data *data)
 		drv_loge("%s bo isn't empty", __func__);
 		return -EINVAL;
 	}
-	auto priv = new GbmMesaBoPriv();
+	auto priv = std::unique_ptr<GbmMesaBoPriv>(new (std::nothrow) GbmMesaBoPriv());
+	if (!priv)
+		return -ENOMEM;
 	for (size_t plane = 0; plane < bo->meta.num_planes; plane++) {
-		priv->fds[plane] = UniqueFd(dup(data->fds[plane]));
+		priv->fds[plane] = UniqueFd(fcntl(data->fds[plane], F_DUPFD_CLOEXEC, 0));
+		if (!priv->fds[plane])
+			return -errno;
 	}
 
 	if (data->use_flags & BO_USE_SW_MASK) {
 		// Mapping require importing by gbm_mesa
 		auto drv = gbm_mesa_get_or_init_driver(bo->drv, true);
+		if (!drv)
+			return -ENODEV;
 		auto wr = drv->wrapper;
 
 		uint32_t s_format = data->format;
 		int s_height = data->height;
 		int s_width = data->width;
 		if (wr->get_gbm_format(s_format) == 0) {
-			s_width = bo->meta.total_size;
+			struct stat st;
+			if (fstat(data->fds[0], &st) || st.st_size <= 0 || st.st_size > INT32_MAX)
+				return -EINVAL;
+			s_width = st.st_size;
 			s_height = 1;
 			s_format = DRM_FORMAT_R8;
 		}
@@ -509,9 +528,11 @@ int gbm_mesa_bo_import(struct bo *bo, struct drv_import_fd_data *data)
 		priv->drv = drv;
 		priv->gbm_bo = wr->import(drv->gbm_dev, data->fds[0], s_width, s_height,
 					  data->strides[0], data->format_modifier, s_format);
+		if (!priv->gbm_bo)
+			return -EINVAL;
 	}
 
-	bo->priv = priv;
+	bo->priv = priv.release();
 
 	return 0;
 }
@@ -527,18 +548,17 @@ int gbm_mesa_bo_destroy(struct bo *bo)
 
 int gbm_mesa_bo_get_plane_fd(struct bo *bo, size_t plane)
 {
-	return dup(((GbmMesaBoPriv *)bo->priv)->fds[plane].Get());
+	int fd = fcntl(((GbmMesaBoPriv *)bo->priv)->fds[plane].Get(), F_DUPFD_CLOEXEC, 0);
+	return fd < 0 ? -errno : fd;
 }
 
 void *gbm_mesa_bo_map(struct bo *bo, struct vma *vma, uint32_t map_flags)
 {
-	auto drv = gbm_mesa_get_or_init_driver(bo->drv, true);
-	auto wr = drv->wrapper;
-
-	vma->length = bo->meta.total_size;
-
 	auto priv = (GbmMesaBoPriv *)bo->priv;
-	assert(priv->gbm_bo != nullptr);
+	if (!priv->gbm_bo)
+		return MAP_FAILED;
+	auto wr = priv->drv->wrapper;
+	vma->length = bo->meta.total_size;
 
 	void *buf = MAP_FAILED;
 
@@ -552,17 +572,15 @@ void *gbm_mesa_bo_map(struct bo *bo, struct vma *vma, uint32_t map_flags)
 
 	wr->map(priv->gbm_bo, s_width, s_height, &buf, &vma->priv);
 
-	return buf;
+	return buf ? buf : MAP_FAILED;
 }
 
 int gbm_mesa_bo_unmap(struct bo *bo, struct vma *vma)
 {
-	auto drv = gbm_mesa_get_or_init_driver(bo->drv, true);
-	auto wr = drv->wrapper;
-
 	auto priv = (GbmMesaBoPriv *)bo->priv;
-	assert(priv->gbm_bo != nullptr);
-	assert(vma->priv != nullptr);
+	if (!priv->gbm_bo || !vma->priv)
+		return -EINVAL;
+	auto wr = priv->drv->wrapper;
 	wr->unmap(priv->gbm_bo, vma->priv);
 	vma->priv = nullptr;
 	return 0;

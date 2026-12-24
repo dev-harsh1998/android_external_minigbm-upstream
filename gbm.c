@@ -222,9 +222,13 @@ PUBLIC struct gbm_bo *gbm_bo_import(struct gbm_device *gbm, uint32_t type, void 
 	uint32_t gbm_format;
 	size_t num_planes, i, num_fds;
 
+	if (!buffer)
+		return NULL;
 	drv_data.use_flags = gbm_convert_usage(usage);
 	switch (type) {
 	case GBM_BO_IMPORT_FD:
+		if (drv_num_planes_from_format(fd_data->format) != 1)
+			return NULL;
 		gbm_format = fd_data->format;
 		drv_data.width = fd_data->width;
 		drv_data.height = fd_data->height;
@@ -241,10 +245,11 @@ PUBLIC struct gbm_bo *gbm_bo_import(struct gbm_device *gbm, uint32_t type, void 
 		drv_data.format = fd_modifier_data->format;
 		num_planes = drv_num_planes_from_modifier(gbm->drv, drv_data.format,
 							  fd_modifier_data->modifier);
-		assert(num_planes);
+		if (!num_planes || num_planes > GBM_MAX_PLANES)
+			return NULL;
 
 		num_fds = fd_modifier_data->num_fds;
-		if (!num_fds || num_fds > num_planes)
+		if (num_fds != 1 && num_fds != num_planes)
 			return NULL;
 
 		drv_data.format_modifier = fd_modifier_data->modifier;
@@ -437,10 +442,10 @@ PUBLIC void *gbm_bo_map2(struct gbm_bo *bo, uint32_t x, uint32_t y, uint32_t wid
 	void *addr;
 	off_t offset;
 	uint32_t map_flags;
-	plane = (size_t)plane;
 	struct rectangle rect = { .x = x, .y = y, .width = width, .height = height };
-	if (!bo || width == 0 || height == 0 || !stride || !map_data)
-		return NULL;
+	if (!bo || width == 0 || height == 0 || !stride || !map_data || plane < 0 ||
+	    (size_t)plane >= drv_num_planes_from_format(drv_bo_get_format(bo->bo)))
+		return MAP_FAILED;
 
 	map_flags = (transfer_flags & GBM_BO_TRANSFER_READ) ? BO_MAP_READ : BO_MAP_NONE;
 	map_flags |= (transfer_flags & GBM_BO_TRANSFER_WRITE) ? BO_MAP_WRITE : BO_MAP_NONE;
@@ -451,7 +456,12 @@ PUBLIC void *gbm_bo_map2(struct gbm_bo *bo, uint32_t x, uint32_t y, uint32_t wid
 
 	*stride = ((struct mapping *)*map_data)->vma->map_strides[plane];
 
-	offset = *stride * rect.y;
-	offset += rect.x * drv_bytes_per_pixel_from_format(bo->gbm_format, plane);
+	offset = (off_t)*stride * rect.y;
+	offset += (off_t)rect.x * drv_bytes_per_pixel_from_format(drv_bo_get_format(bo->bo), plane);
+	if ((uint64_t)offset >= drv_bo_get_plane_size(bo->bo, plane)) {
+		drv_bo_unmap(bo->bo, *map_data);
+		*map_data = NULL;
+		return MAP_FAILED;
+	}
 	return (void *)((uint8_t *)addr + offset);
 }

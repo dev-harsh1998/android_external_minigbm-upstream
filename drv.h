@@ -160,7 +160,9 @@ struct drv_import_fd_data {
 struct vma {
 	void *addr;
 	size_t length;
-	uint32_t inode;
+	unsigned long inode;
+	/* Non-NULL for mappings bound to a particular backend object. */
+	struct bo *owner;
 	uint32_t map_flags;
 	int32_t refcount;
 	uint32_t map_strides[DRV_MAX_PLANES];

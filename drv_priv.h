@@ -47,7 +47,7 @@ struct bo {
 	bool is_test_buffer;
 	/* handle are mandatory only for SCANOUT buffers */
 	union bo_handle handle;
-	uint32_t inode;
+	unsigned long inode;
 	void *priv;
 };
 
@@ -72,6 +72,7 @@ struct driver {
 	pthread_mutex_t mappings_lock;
 	struct drv_array *mappings;
 	struct drv_array *combos;
+	bool combination_error;
 	bool compression;
 	bool log_bos;
 	bool p010_enabled;
@@ -105,6 +106,7 @@ struct backend {
 	/* An explicit flush must never consume the caller's mapping reference. */
 	int (*bo_flush)(struct bo *bo, struct mapping *mapping);
 	bool unmap_after_flush;
+	bool private_mappings;
 	int (*bo_get_plane_fd)(struct bo *bo, size_t plane);
 	uint32_t (*bo_get_map_stride)(struct bo *bo);
 	void (*resolve_format_and_use_flags)(struct driver *drv, uint32_t format,

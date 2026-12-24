@@ -188,8 +188,6 @@ static const struct backend *drv_get_backend(int fd)
 	}
 	if (graphics_is_mesa) {
 		drv_loge("no matching backend, using gbm_mesa backend as fallback\n");
-		if (fd >= 0)
-			close(fd);
 		return &backend_gbm_mesa;
 	}
 #endif
@@ -248,7 +246,9 @@ struct driver *drv_create(int fd, const struct backend *backend)
 	if (drv->backend->init) {
 		/* this might update drv->backend to point to another sub-backend */
 		ret = drv->backend->init(drv);
-		if (ret) {
+		if (ret || drv->combination_error) {
+			if (!ret && drv->backend->close)
+				drv->backend->close(drv);
 			drv_array_destroy(drv->combos);
 			goto free_mappings;
 		}
@@ -371,92 +371,78 @@ static void drv_bo_mapping_destroy(struct bo *bo)
 	 * associated with the buffer.
 	 */
 	pthread_mutex_lock(&drv->mappings_lock);
-	for (size_t plane = 0; plane < bo->meta.num_planes; plane++) {
-		while (idx < drv_array_size(drv->mappings)) {
-			struct mapping *mapping =
-			    (struct mapping *)drv_array_at_idx(drv->mappings, idx);
-			if (mapping->vma->inode != bo->inode) {
-				idx++;
-				continue;
-			}
-
-			if (!--mapping->vma->refcount) {
-				int ret = drv->backend->bo_unmap(bo, mapping->vma);
-				if (ret) {
-					pthread_mutex_unlock(&drv->mappings_lock);
-					assert(ret);
-					drv_loge("munmap failed\n");
-					return;
-				}
-
-				free(mapping->vma);
-			}
-
-			/* This shrinks and shifts the array, so don't increment idx. */
-			drv_array_remove(drv->mappings, idx);
+	while (idx < drv_array_size(drv->mappings)) {
+		struct mapping *mapping = drv_array_at_idx(drv->mappings, idx);
+		if (mapping->vma->inode != bo->inode ||
+		    (mapping->vma->owner && mapping->vma->owner != bo)) {
+			idx++;
+			continue;
 		}
+		if (!--mapping->vma->refcount) {
+			if (drv->backend->bo_unmap(bo, mapping->vma))
+				drv_loge("munmap failed\n");
+			free(mapping->vma);
+		}
+		drv_array_remove(drv->mappings, idx);
 	}
 	pthread_mutex_unlock(&drv->mappings_lock);
 }
 
-/*
- * Acquire a reference on plane buffers of the bo.
- */
-static void drv_bo_acquire(struct bo *bo)
+/* All planes share a single BO. Count imports, not planes. Never remove and
+ * reinsert a live entry: insertion can fail under memory pressure. */
+static int drv_bo_acquire_locked(struct bo *bo)
 {
 	struct driver *drv = bo->drv;
+	void *value;
+	if (!bo->inode)
+		return -EINVAL;
+	if (!drmHashLookup(drv->buffer_table, bo->inode, &value)) {
+		size_t *refs = value;
+		if (*refs == SIZE_MAX)
+			return -EOVERFLOW;
+		++*refs;
+		return 0;
+	}
 
-	pthread_mutex_lock(&drv->buffer_table_lock);
-	for (size_t plane = 0; plane < bo->meta.num_planes; plane++) {
-		uintptr_t num = 0;
-		if (!bo->inode) {
-			int fd = drv_bo_get_plane_fd(bo, plane);
+	size_t *refs = malloc(sizeof(*refs));
+	if (!refs)
+		return -ENOMEM;
+	*refs = 1;
+	if (drmHashInsert(drv->buffer_table, bo->inode, refs)) {
+		free(refs);
+		return -ENOMEM;
+	}
+	return 0;
+}
+
+static void drv_bo_discard(struct bo *bo)
+{
+	if (bo->drv->backend->bo_release)
+		bo->drv->backend->bo_release(bo);
+	if (bo->drv->backend->bo_destroy)
+		bo->drv->backend->bo_destroy(bo);
+}
+
+static int drv_bo_register_new(struct bo *bo)
+{
+	struct driver *drv = bo->drv;
+	int ret = 0;
+	if (!bo->inode) {
+		int fd = drv_bo_get_plane_fd(bo, 0);
+		if (fd < 0) {
+			ret = fd;
+		} else {
 			bo->inode = drv_get_inode(fd);
 			close(fd);
 		}
-
-		if (!drmHashLookup(drv->buffer_table, bo->inode, (void **)&num))
-			drmHashDelete(drv->buffer_table, bo->inode);
-
-		drmHashInsert(drv->buffer_table, bo->inode, (void *)(num + 1));
 	}
-	pthread_mutex_unlock(&drv->buffer_table_lock);
-}
-
-/*
- * Release a reference on plane buffers of the bo. Return true when the bo has lost all its
- * references. Otherwise, return false.
- */
-static bool drv_bo_release(struct bo *bo)
-{
-	struct driver *drv = bo->drv;
-	uintptr_t num;
-
-	if (drv->backend->bo_release)
-		drv->backend->bo_release(bo);
-
 	pthread_mutex_lock(&drv->buffer_table_lock);
-	for (size_t plane = 0; plane < bo->meta.num_planes; plane++) {
-		if (!drmHashLookup(drv->buffer_table, bo->inode, (void **)&num)) {
-			drmHashDelete(drv->buffer_table, bo->inode);
-
-			if (num > 1) {
-				drmHashInsert(drv->buffer_table, bo->inode, (void *)(num - 1));
-			}
-		}
-	}
-
-	/* The same buffer can back multiple planes with different offsets. */
-	for (size_t plane = 0; plane < bo->meta.num_planes; plane++) {
-		if (!drmHashLookup(drv->buffer_table, bo->inode, (void **)&num)) {
-			/* num is positive if found in the hashmap. */
-			pthread_mutex_unlock(&drv->buffer_table_lock);
-			return false;
-		}
-	}
+	if (!ret)
+		ret = drv_bo_acquire_locked(bo);
+	if (ret)
+		drv_bo_discard(bo);
 	pthread_mutex_unlock(&drv->buffer_table_lock);
-
-	return true;
+	return ret;
 }
 
 struct bo *drv_bo_create(struct driver *drv, uint32_t width, uint32_t height, uint32_t format,
@@ -485,14 +471,13 @@ struct bo *drv_bo_create(struct driver *drv, uint32_t width, uint32_t height, ui
 		ret = drv->backend->bo_create(bo, width, height, format, use_flags);
 	}
 
+	if (!ret && !is_test_alloc)
+		ret = drv_bo_register_new(bo);
 	if (ret) {
-		errno = -ret;
 		free(bo);
+		errno = ret < 0 ? -ret : EIO;
 		return NULL;
 	}
-
-	if (!is_test_alloc)
-		drv_bo_acquire(bo);
 
 	if (!is_test_alloc && drv->log_bos)
 		drv_bo_log_info(bo, "legacy created");
@@ -532,13 +517,13 @@ struct bo *drv_bo_create_with_modifiers(struct driver *drv, uint32_t width, uint
 							     count);
 	}
 
+	if (!ret)
+		ret = drv_bo_register_new(bo);
 	if (ret) {
 		free(bo);
 		errno = ret < 0 ? -ret : EIO;
 		return NULL;
 	}
-
-	drv_bo_acquire(bo);
 
 	if (drv->log_bos)
 		drv_bo_log_info(bo, "created");
@@ -548,9 +533,25 @@ struct bo *drv_bo_create_with_modifiers(struct driver *drv, uint32_t width, uint
 
 void drv_bo_destroy(struct bo *bo)
 {
-	if (!bo->is_test_buffer && drv_bo_release(bo)) {
-		drv_bo_mapping_destroy(bo);
-		bo->drv->backend->bo_destroy(bo);
+	if (!bo->is_test_buffer) {
+		struct driver *drv = bo->drv;
+		void *value;
+		/* Serialize the last GEM_CLOSE with PRIME_FD_TO_HANDLE on another thread. */
+		pthread_mutex_lock(&drv->buffer_table_lock);
+		if (!drmHashLookup(drv->buffer_table, bo->inode, &value)) {
+			size_t *refs = value;
+			if (!--*refs) {
+				drmHashDelete(drv->buffer_table, bo->inode);
+				free(refs);
+				drv_bo_mapping_destroy(bo);
+				drv_bo_discard(bo);
+			} else if (drv->backend->bo_release) {
+				if (drv->backend->private_mappings)
+					drv_bo_mapping_destroy(bo);
+				drv->backend->bo_release(bo);
+			}
+		}
+		pthread_mutex_unlock(&drv->buffer_table_lock);
 	}
 
 	free(bo);
@@ -568,18 +569,36 @@ struct bo *drv_bo_import(struct driver *drv, struct drv_import_fd_data *data)
 	if (!bo)
 		return NULL;
 
-	/* this might update bo->drv to point to another sub-driver */
+	bo->inode = drv_get_inode(data->fds[0]);
+	if (!bo->inode) {
+		free(bo);
+		errno = EINVAL;
+		return NULL;
+	}
+	pthread_mutex_lock(&drv->buffer_table_lock);
 	ret = drv->backend->bo_import(bo, data);
+	if (!ret) {
+		/* MediaTek may forward to its DMA heap subdriver. */
+		if (bo->drv != drv) {
+			pthread_mutex_unlock(&drv->buffer_table_lock);
+			drv = bo->drv;
+			pthread_mutex_lock(&drv->buffer_table_lock);
+		}
+		ret = drv_bo_acquire_locked(bo);
+		if (ret)
+			drv_bo_discard(bo);
+	}
+	pthread_mutex_unlock(&drv->buffer_table_lock);
 	if (ret) {
 		free(bo);
+		errno = ret < 0 ? -ret : EIO;
 		return NULL;
 	}
 
-	bo->inode = drv_get_inode(data->fds[0]);
-
-	drv_bo_acquire(bo);
-
 	bo->meta.format_modifier = data->format_modifier;
+	/* Some backends validated and populated the complete imported layout. */
+	if (bo->meta.total_size)
+		goto done;
 	for (plane = 0; plane < bo->meta.num_planes; plane++) {
 		bo->meta.strides[plane] = data->strides[plane];
 		bo->meta.offsets[plane] = data->offsets[plane];
@@ -591,19 +610,23 @@ struct bo *drv_bo_import(struct driver *drv, struct drv_import_fd_data *data)
 		}
 
 		lseek(data->fds[plane], 0, SEEK_SET);
-		if (plane == bo->meta.num_planes - 1 || data->offsets[plane + 1] == 0)
-			bo->meta.sizes[plane] = seek_end - data->offsets[plane];
-		else
-			bo->meta.sizes[plane] = data->offsets[plane + 1] - data->offsets[plane];
-
-		if ((int64_t)bo->meta.offsets[plane] + bo->meta.sizes[plane] > seek_end) {
-			drv_loge("buffer size is too large.\n");
+		uint64_t end = seek_end;
+		if (plane + 1 < bo->meta.num_planes && data->offsets[plane + 1])
+			end = data->offsets[plane + 1];
+		if (!data->strides[plane] || end <= data->offsets[plane] ||
+		    end > (uint64_t)seek_end ||
+		    end - data->offsets[plane] > UINT32_MAX ||
+		    end - data->offsets[plane] > SIZE_MAX - bo->meta.total_size) {
+			drv_loge("Invalid plane extent.\n");
 			goto destroy_bo;
 		}
-
+		bo->meta.sizes[plane] = end - data->offsets[plane];
+		if (data->plane_sizes && data->plane_sizes[plane] > bo->meta.sizes[plane])
+			goto destroy_bo;
 		bo->meta.total_size += bo->meta.sizes[plane];
 	}
 
+done:
 	if (drv->log_bos)
 		drv_bo_log_info(bo, "imported");
 
@@ -611,6 +634,7 @@ struct bo *drv_bo_import(struct driver *drv, struct drv_import_fd_data *data)
 
 destroy_bo:
 	drv_bo_destroy(bo);
+	errno = EINVAL;
 	return NULL;
 }
 
@@ -624,6 +648,8 @@ void *drv_bo_map(struct bo *bo, const struct rectangle *rect, uint32_t map_flags
 	uint8_t *addr;
 	struct mapping mapping = { 0 };
 
+	if (!map_data)
+		return MAP_FAILED;
 	*map_data = NULL;
 	if (!rect || !rect->width || !rect->height || rect->x > bo->meta.width ||
 	    rect->width > bo->meta.width - rect->x || rect->y > bo->meta.height ||
@@ -639,7 +665,9 @@ void *drv_bo_map(struct bo *bo, const struct rectangle *rect, uint32_t map_flags
 
 	for (i = 0; i < drv_array_size(drv->mappings); i++) {
 		struct mapping *prior = (struct mapping *)drv_array_at_idx(drv->mappings, i);
-		if (prior->vma->inode != bo->inode || prior->vma->map_flags != map_flags)
+		if (prior->vma->inode != bo->inode || prior->vma->map_flags != map_flags ||
+		    (prior->vma->owner && prior->vma->owner != bo) ||
+		    prior->refcount == UINT32_MAX)
 			continue;
 
 		if (rect->x != prior->rect.x || rect->y != prior->rect.y ||
@@ -653,7 +681,9 @@ void *drv_bo_map(struct bo *bo, const struct rectangle *rect, uint32_t map_flags
 
 	for (i = 0; i < drv_array_size(drv->mappings); i++) {
 		struct mapping *prior = (struct mapping *)drv_array_at_idx(drv->mappings, i);
-		if (prior->vma->inode != bo->inode || prior->vma->map_flags != map_flags)
+		if (prior->vma->inode != bo->inode || prior->vma->map_flags != map_flags ||
+		    (prior->vma->owner && prior->vma->owner != bo) ||
+		    prior->vma->refcount == INT32_MAX)
 			continue;
 
 		prior->vma->refcount++;
@@ -680,6 +710,7 @@ void *drv_bo_map(struct bo *bo, const struct rectangle *rect, uint32_t map_flags
 	mapping.vma->refcount = 1;
 	mapping.vma->addr = addr;
 	mapping.vma->inode = bo->inode;
+	mapping.vma->owner = drv->backend->private_mappings ? bo : NULL;
 	mapping.vma->map_flags = map_flags;
 
 success:
@@ -748,8 +779,6 @@ int drv_bo_invalidate(struct bo *bo, struct mapping *mapping)
 
 	assert(mapping);
 	assert(mapping->vma);
-	assert(mapping->refcount > 0);
-	assert(mapping->vma->refcount > 0);
 
 	if (bo->drv->backend->bo_invalidate)
 		ret = bo->drv->backend->bo_invalidate(bo, mapping);
@@ -763,8 +792,6 @@ int drv_bo_flush(struct bo *bo, struct mapping *mapping)
 
 	assert(mapping);
 	assert(mapping->vma);
-	assert(mapping->refcount > 0);
-	assert(mapping->vma->refcount > 0);
 
 	if (bo->drv->backend->bo_flush)
 		ret = bo->drv->backend->bo_flush(bo, mapping);
