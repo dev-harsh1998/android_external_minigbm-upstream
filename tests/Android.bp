@@ -1,0 +1,30 @@
+package {
+    default_applicable_licenses: ["external_minigbm_license_upstream"],
+}
+
+// Run explicitly on a device using the native MSM allocator and mapper.
+cc_test {
+    name: "minigbm_upstream_msm_test",
+    defaults: ["android.hardware.graphics.common-ndk_static"],
+    srcs: ["msm_android.cpp"],
+    cpp_std: "c++20",
+    cflags: ["-Wall", "-Werror"],
+    header_libs: [
+        "libdrm_headers",
+        "libimapper_providerutils",
+        "libimapper_stablec",
+    ],
+    shared_libs: [
+        "libbase",
+        "libbinder_ndk",
+        "libcutils",
+        "libdl",
+        "liblog",
+        "libsync",
+    ],
+    static_libs: [
+        "android.hardware.common-V2-ndk",
+        "android.hardware.graphics.allocator-V3-ndk",
+        "libaidlcommonsupport",
+    ],
+}

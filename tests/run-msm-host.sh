@@ -1,0 +1,44 @@
+#!/bin/bash
+# Run from a configured Android checkout after building the minigbm modules.
+# The test uses the host libcutils and generated graphics headers, never a GPU.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+top=${ANDROID_BUILD_TOP:?Set ANDROID_BUILD_TOP to the Android source root}
+host=${ANDROID_HOST_OUT:-$top/out/host/linux-x86}
+gen=${OUT_DIR:-$top/out}/soong/.intermediates/hardware/interfaces/graphics/common/aidl
+[[ $gen = /* ]] || gen="$top/$gen"
+aidl=$(find "$gen" -path '*/gen/include/aidl/android/hardware/graphics/common/Smpte2086.h' |
+       sort -V | tail -1)
+test -n "$aidl"
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+flags=(-g -O1 -fno-omit-frame-pointer -fno-sanitize-recover=all -fsanitize=address,undefined
+       -D_FILE_OFFSET_BITS=64 -D_GNU_SOURCE -DDRV_MSM -DSC_7280 -DQCOM_DISABLE_COMPRESSED_NV12
+       -DANDROID_API_LEVEL=36 '-D__INTRODUCED_IN(x)=' -I. -I"$top/external/libdrm" -I"$top/external/libdrm/include/drm"
+       -Wall -Werror -Wno-unused-parameter)
+for file in drv.c drv_helpers.c drv_array_helpers.c msm.c gbm.c gbm_helpers.c; do
+    "${CC_HOST:-clang}" "${flags[@]}" -I"$top/system/core/libsync/include" -c "$file" \
+        -o "$tmp/${file##*/}.o"
+done
+# Exercise ChromiumOS's UBWC chroma fix without changing nabu's linear NV12 configuration.
+"${CC_HOST:-clang}" "${flags[@]}" -UQCOM_DISABLE_COMPRESSED_NV12 \
+    -Dbackend_msm=backend_msm_ubwc -c msm.c -o "$tmp/msm_ubwc.o"
+includes=(-isystem "${aidl%/aidl/android/hardware/graphics/common/Smpte2086.h}")
+for dir in system/core/{libcutils,libsystem,libsync} system/logging/liblog \
+           frameworks/native/libs/{arect,nativebase,nativewindow}; do
+    includes+=(-isystem "$top/$dir/include")
+done
+for dir in hardware/libhardware/include_all frameworks/native/libs/binder/ndk/include_{cpp,ndk,platform}; do
+    includes+=(-isystem "$top/$dir")
+done
+wrap=()
+for symbol in drv_create drmIoctl drmPrimeHandleToFD drmHashInsert drv_array_append \
+              open64 ftruncate64 mmap64; do
+    wrap+=("-Wl,--wrap=$symbol")
+done
+lld=$(ls -d "$top"/prebuilts/clang/host/linux-x86/clang-r*/bin/ld.lld | sort -V | tail -1)
+"${CXX_HOST:-clang++}" "${flags[@]}" --ld-path="$lld" -std=c++20 -fno-operator-names "${includes[@]}" \
+    cros_gralloc/cros_gralloc_{driver,buffer,helpers}.cc tests/msm_host.cc "$tmp"/*.o \
+    "${wrap[@]}" -pthread -ldl -l:libdrm.so.2 -L"$host/lib64" -lcutils -llog \
+    -Wl,-rpath,"$host/lib64" -o "$tmp/msm_host"
+ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=print_stacktrace=1 "$tmp/msm_host"
