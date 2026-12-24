@@ -558,10 +558,11 @@ void drv_bo_destroy(struct bo *bo)
 				free(refs);
 				drv_bo_mapping_destroy(bo);
 				drv_bo_discard(bo);
-			} else if (drv->backend->bo_release) {
+			} else {
 				if (drv->backend->private_mappings)
 					drv_bo_mapping_destroy(bo);
-				drv->backend->bo_release(bo);
+				if (drv->backend->bo_release)
+					drv->backend->bo_release(bo);
 			}
 		}
 		pthread_mutex_unlock(&drv->buffer_table_lock);

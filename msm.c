@@ -510,6 +510,8 @@ const struct backend backend_msm = {
 	.bo_invalidate = msm_bo_invalidate,
 	.bo_flush = msm_bo_flush,
 	.unmap_after_flush = true,
+	/* Independent imports of an inode can describe different lengths and modifiers. */
+	.private_mappings = true,
 	.resolve_format_and_use_flags = drv_resolve_format_and_use_flags_helper,
 	.get_max_texture_2d_size = msm_get_max_texture_2d_size,
 };

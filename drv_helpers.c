@@ -466,6 +466,8 @@ int drv_prime_bo_import(struct bo *bo, struct drv_import_fd_data *data)
 	 * importing anything: closing a partially imported handle could invalidate
 	 * another live buffer. */
 	struct stat first;
+	if (!bo->meta.num_planes || bo->meta.num_planes > DRV_MAX_PLANES)
+		return -EINVAL;
 	if (fstat(data->fds[0], &first))
 		return -errno;
 	for (size_t plane = 1; plane < bo->meta.num_planes; plane++) {
