@@ -26,6 +26,7 @@ extern "C" {
 // Only MSM is linked in this test. Avoid pulling unrelated backend dependencies in.
 extern const backend backend_msm;
 extern const backend backend_msm_ubwc;
+extern const backend backend_msm_cached;
 #define UNUSED_BACKEND(name) extern const backend backend_##name = {}
 UNUSED_BACKEND(dumb_generic);
 UNUSED_BACKEND(evdi);
@@ -54,6 +55,33 @@ static std::atomic<bool> live;
 static std::atomic<int> closes;
 static bool failExport, failInsert, failAppend, failTruncate, failMap;
 static driver* active;
+static constexpr off_t gemOffset = 1LL << 32;
+
+struct CacheProbe {
+    bool failNew, failPageSize, failInfo, zeroOffset, failUnmap;
+    int queries, cleans, exports;
+    uint32_t flags;
+    void* ptr;
+    size_t length;
+};
+static CacheProbe* cache;
+
+long __real_sysconf(int);
+long __wrap_sysconf(int name) {
+    if (cache && cache->failPageSize && name == _SC_PAGESIZE) return -1;
+    return __real_sysconf(name);
+}
+
+// Replace only dc civac and its barriers. The private mmap must already have
+// faulted in the entire allocation, including a partially used last page.
+void msm_cache_range(void* ptr, size_t length) {
+    assert(cache && live && ptr == cache->ptr && length == cache->length);
+    const size_t page = sysconf(_SC_PAGESIZE);
+    std::vector<unsigned char> resident((length + page - 1) / page);
+    assert(!mincore(ptr, length, resident.data()));
+    for (auto entry : resident) assert(entry & 1);
+    ++cache->cleans;
+}
 
 int sync_wait(int, int) {
     errno = EINVAL;
@@ -78,6 +106,15 @@ int __wrap_drmIoctl(int fd, unsigned long cmd, void* data) {
     switch (cmd) {
         case DRM_IOCTL_MSM_GEM_NEW: {
             auto* req = static_cast<drm_msm_gem_new*>(data);
+            if (cache) {
+                if (cache->failNew) {
+                    errno = ENOMEM;
+                    return -1;
+                }
+                cache->flags = req->flags;
+                cache->length = req->size;
+                assert(!ftruncate(fd, 0));
+            }
             assert(!live.exchange(true));
             assert(ftruncate(fd, req->size) == 0);
             req->handle = 1;
@@ -87,10 +124,19 @@ int __wrap_drmIoctl(int fd, unsigned long cmd, void* data) {
             live = true;
             static_cast<drm_prime_handle*>(data)->handle = 1;
             return 0;
-        case DRM_IOCTL_MSM_GEM_INFO:
-            assert(live);
-            static_cast<drm_msm_gem_info*>(data)->offset = 0;
+        case DRM_IOCTL_MSM_GEM_INFO: {
+            auto* req = static_cast<drm_msm_gem_info*>(data);
+            assert(live && req->handle == 1);
+            if (cache) {
+                ++cache->queries;
+                if (cache->failInfo) {
+                    errno = EACCES;
+                    return -1;
+                }
+            }
+            req->offset = cache && cache->zeroOffset ? 0 : gemOffset;
             return 0;
+        }
         case DRM_IOCTL_GEM_CLOSE:
             assert(live.exchange(false));
             ++closes;
@@ -102,6 +148,11 @@ int __wrap_drmIoctl(int fd, unsigned long cmd, void* data) {
 
 int __wrap_drmPrimeHandleToFD(int fd, uint32_t, uint32_t, int* result) {
     assert(live);
+    if (cache) {
+        assert(!cache->ptr);
+        if (cache->flags == MSM_BO_CACHED) assert(cache->cleans > 0);
+        ++cache->exports;
+    }
     if (failExport) {
         errno = EMFILE;
         return -1;
@@ -135,7 +186,27 @@ void* __wrap_mmap64(void* p, size_t len, int prot, int flags, int fd, off_t off)
         errno = ENOMEM;
         return MAP_FAILED;
     }
-    return __real_mmap64(p, len, prot, flags, fd, off);
+    if (off != gemOffset) return __real_mmap64(p, len, prot, flags, fd, off);
+    void* ptr = __real_mmap64(p, len, prot, flags, fd, 0);
+    if (cache) {
+        assert(!cache->ptr && ptr != MAP_FAILED && len == cache->length);
+        assert(prot == PROT_READ && flags == MAP_SHARED);
+        cache->ptr = ptr;
+    }
+    return ptr;
+}
+
+int __real_munmap(void*, size_t);
+int __wrap_munmap(void* ptr, size_t len) {
+    if (cache && ptr == cache->ptr) {
+        assert(len == cache->length && cache->cleans);
+        if (cache->failUnmap) {
+            errno = ENOMEM;
+            return -1;
+        }
+        cache->ptr = nullptr;
+    }
+    return __real_munmap(ptr, len);
 }
 } // extern "C"
 
@@ -153,6 +224,76 @@ static void finish(driver* drv) {
     int fd = drv_get_fd(drv);
     drv_destroy(drv);
     close(fd);
+}
+
+static void cachedBuffers() {
+    driver* drv = drv_create(-1, &backend_msm_cached);
+    assert(drv);
+    const int before = fdCount();
+    CacheProbe probe{};
+    cache = &probe;
+    const auto capture = cros_gralloc_convert_usage(
+            GRALLOC_USAGE_HW_COMPOSER | GRALLOC_USAGE_HW_RENDER | GRALLOC_USAGE_HW_TEXTURE |
+            GRALLOC_USAGE_SW_READ_OFTEN | GRALLOC_USAGE_SW_WRITE_OFTEN);
+    auto allocate = [&] { return drv_bo_create(drv, 256, 256, DRM_FORMAT_ABGR8888, capture); };
+    assert(drv_is_size_supported(drv, 256, 256, DRM_FORMAT_ABGR8888, capture));
+    assert(!probe.flags && !probe.queries && !probe.cleans && !live);
+    auto failure = [&](bool& inject, int error, int expectedCloses) {
+        probe = {};
+        const int start = closes;
+        inject = true;
+        assert(!allocate() && errno == error && !live);
+        inject = false;
+        assert(closes == start + expectedCloses && !probe.exports);
+        assert(!drv_array_size(drv->mappings) && fdCount() == before);
+        if (probe.ptr) {
+            // The forced munmap failure leaves a real test mapping to release.
+            assert(&inject == &probe.failUnmap && !munmap(probe.ptr, probe.length));
+        }
+    };
+    failure(probe.failNew, ENOMEM, 0);
+    failure(probe.failPageSize, EINVAL, 1);
+    failure(probe.failInfo, EACCES, 1);
+    failure(probe.zeroOffset, EIO, 1);
+    failure(failMap, ENOMEM, 1);
+    failure(probe.failUnmap, ENOMEM, 1);
+
+    probe = {};
+    auto* b = allocate();
+    assert(b && drv_bo_cached(b) && probe.flags == MSM_BO_CACHED);
+    assert(probe.length == 256 * 256 * 4 && probe.queries == 1 && probe.cleans == 1);
+    assert(!probe.ptr && probe.exports && !drv_array_size(drv->mappings));
+    drv_import_fd_data data{};
+    data.width = data.height = 256;
+    data.format = DRM_FORMAT_ABGR8888;
+    data.use_flags = capture;
+    data.strides[0] = b->meta.strides[0];
+    data.fds[0] = drv_bo_get_plane_fd(b, 0);
+    auto* imported = drv_bo_import(drv, &data);
+    assert(imported && drv_bo_cached(imported) && probe.queries == 1 && probe.cleans == 1);
+    drv_bo_destroy(b);
+    rectangle rect{0, 0, 256, 256};
+    mapping* map = nullptr;
+    assert(drv_bo_map(imported, &rect, BO_MAP_READ, &map, 0) != MAP_FAILED);
+    assert(probe.cleans == 2 && probe.ptr);
+    assert(!drv_bo_flush_or_unmap(imported, map) && probe.cleans == 3 && !probe.ptr);
+    drv_bo_destroy(imported);
+    close(data.fds[0]);
+
+    probe = {};
+    const auto bytes = 2 * sysconf(_SC_PAGESIZE) + 1;
+    b = drv_bo_create(drv, bytes, 1, DRM_FORMAT_R8, BO_USE_SW_READ_OFTEN);
+    assert(b && probe.length == static_cast<size_t>(bytes + 63) && probe.cleans == 1);
+    drv_bo_destroy(b);
+    probe = {};
+    b = drv_bo_create(drv, 640, 384, DRM_FORMAT_P010, cros_gralloc_convert_usage(0x400900));
+    assert(b && !drv_bo_cached(b) && (probe.flags & MSM_BO_WC));
+    assert(!probe.queries && !probe.cleans && !probe.ptr);
+    drv_bo_destroy(b);
+    cache = nullptr;
+    assert(fdCount() == before);
+    finish(drv);
+    puts("PASS: initial cached clean before export, partial page, failures, imports and WC playback");
 }
 
 static void layouts() {
@@ -608,6 +749,7 @@ static void gralloc() {
 int main() {
     int before = fdCount();
     layouts();
+    cachedBuffers();
     driverLifetime();
     gbmImports();
     assert(fdCount() == before);

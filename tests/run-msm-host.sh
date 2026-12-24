@@ -25,6 +25,9 @@ done
 # Exercise ChromiumOS's UBWC chroma fix without changing nabu's linear NV12 configuration.
 "${CC_HOST:-clang}" "${flags[@]}" -UQCOM_DISABLE_COMPRESSED_NV12 \
     -Dbackend_msm=backend_msm_ubwc -c msm.c -o "$tmp/msm_ubwc.o"
+# Run the actual cached allocation and CPU access paths on a host without ARM64.
+"${CC_HOST:-clang}" "${flags[@]}" -DMSM_MOCK_CACHE \
+    -Dbackend_msm=backend_msm_cached -c msm.c -o "$tmp/msm_cached.o"
 includes=(-isystem "${aidl%/aidl/android/hardware/graphics/common/Smpte2086.h}")
 for dir in system/core/{libcutils,libsystem,libsync} system/logging/liblog \
            frameworks/native/libs/{arect,nativebase,nativewindow}; do
@@ -36,7 +39,7 @@ for dir in hardware/libhardware/include_all frameworks/native/libs/binder/ndk/in
 done
 wrap=()
 for symbol in drv_create drmIoctl drmPrimeHandleToFD drmHashInsert drv_array_append \
-              open64 ftruncate64 mmap64; do
+              open64 ftruncate64 mmap64 munmap sysconf; do
     wrap+=("-Wl,--wrap=$symbol")
 done
 lld=$(ls -d "$top"/prebuilts/clang/host/linux-x86/clang-r*/bin/ld.lld | sort -V | tail -1)
