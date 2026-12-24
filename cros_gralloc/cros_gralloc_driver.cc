@@ -12,12 +12,10 @@
 #include <fcntl.h>
 #include <hardware/gralloc.h>
 #include <linux/dma-buf.h>
-#include <linux/magic.h>
 #include <linux/memfd.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
-#include <sys/vfs.h>
 #include <syscall.h>
 #include <xf86drm.h>
 
@@ -97,19 +95,27 @@ static bool valid_reserved_region(cros_gralloc_handle_t hnd)
 
 	const int fd = hnd->fds[hnd->num_planes];
 	struct stat metadata, pixels;
-	struct statfs fs;
-	if (fstatfs(fd, &fs) || fstat(hnd->fds[0], &pixels))
+	if (fstat(fd, &metadata) || fstat(hnd->fds[0], &pixels))
+		return false;
+	if (metadata.st_dev == pixels.st_dev && metadata.st_ino == pixels.st_ino)
 		return false;
 
-	/* Check the seal before the size: a later truncate would SIGBUS the mapper. */
-	if (fs.f_type != DMA_BUF_MAGIC) {
+	/* Linux exports DMA-BUFs as anonymous inodes on one private mount.
+	 * Compare against the pixel fd, which PRIME validates during import.
+	 * fstatfs requires filesystem permissions Android mapper clients lack. */
+	if (!(metadata.st_mode & S_IFMT)) {
+		if ((pixels.st_mode & S_IFMT) || metadata.st_dev != pixels.st_dev)
+			return false;
+	} else {
+		if (!S_ISREG(metadata.st_mode))
+			return false;
+		/* Recheck the size after verifying the seal to exclude a concurrent shrink. */
 		const int seals = fcntl(fd, F_GET_SEALS);
-		if (seals < 0 || !(seals & F_SEAL_SHRINK))
+		if (seals < 0 || !(seals & F_SEAL_SHRINK) || fstat(fd, &metadata))
 			return false;
 	}
-	return !fstat(fd, &metadata) && metadata.st_size >= 0 &&
-	       static_cast<uint64_t>(metadata.st_size) >= hnd->reserved_region_size &&
-	       (metadata.st_dev != pixels.st_dev || metadata.st_ino != pixels.st_ino);
+	return metadata.st_size >= 0 &&
+	       static_cast<uint64_t>(metadata.st_size) >= hnd->reserved_region_size;
 }
 
 std::shared_ptr<cros_gralloc_driver> cros_gralloc_driver::get_instance()
