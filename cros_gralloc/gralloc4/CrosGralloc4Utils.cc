@@ -82,6 +82,17 @@ int convertToCrosDescriptor(const BufferDescriptorInfo& descriptor,
 }
 
 int convertToMapUsage(uint64_t grallocUsage, uint32_t* outMapUsage) {
+    constexpr uint64_t readMask = static_cast<uint64_t>(BufferUsage::CPU_READ_MASK);
+    constexpr uint64_t writeMask = static_cast<uint64_t>(BufferUsage::CPU_WRITE_MASK);
+    const auto read = static_cast<BufferUsage>(grallocUsage & readMask);
+    const auto write = static_cast<BufferUsage>(grallocUsage & writeMask);
+    if (!grallocUsage || (grallocUsage & ~(readMask | writeMask)) ||
+        (read != BufferUsage::CPU_READ_NEVER && read != BufferUsage::CPU_READ_RARELY &&
+         read != BufferUsage::CPU_READ_OFTEN) ||
+        (write != BufferUsage::CPU_WRITE_NEVER && write != BufferUsage::CPU_WRITE_RARELY &&
+         write != BufferUsage::CPU_WRITE_OFTEN)) {
+        return -EINVAL;
+    }
     *outMapUsage = cros_gralloc_convert_map_usage(grallocUsage);
     return 0;
 }

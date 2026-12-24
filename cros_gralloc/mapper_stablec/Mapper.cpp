@@ -194,18 +194,18 @@ AIMapper_Error CrosGrallocMapperV5::lock(buffer_handle_t _Nonnull bufferHandle, 
                                          void* _Nullable* _Nonnull outData) {
     // We take ownership of the FD in all cases, even for errors
     unique_fd acquireFence(acquireFenceRawFd);
+    *outData = nullptr;
     VALIDATE_DRIVER_AND_BUFFER_HANDLE(bufferHandle)
-    if (cpuUsage == 0) {
+    uint32_t mapUsage;
+    if (convertToMapUsage(cpuUsage, &mapUsage)) {
         ALOGE("Failed to lock. Bad cpu usage: %" PRIu64 ".", cpuUsage);
         return AIMAPPER_ERROR_BAD_VALUE;
     }
 
-    uint32_t mapUsage = cros_gralloc_convert_map_usage(cpuUsage);
-
     cros_gralloc_handle_t crosHandle = cros_gralloc_convert_handle(bufferHandle);
     if (crosHandle == nullptr) {
         ALOGE("Failed to lock. Invalid handle.");
-        return AIMAPPER_ERROR_BAD_VALUE;
+        return AIMAPPER_ERROR_BAD_BUFFER;
     }
 
     struct rectangle rect;
@@ -243,7 +243,8 @@ AIMapper_Error CrosGrallocMapperV5::lock(buffer_handle_t _Nonnull bufferHandle, 
     int32_t status = mDriver->lock(bufferHandle, acquireFence.get(),
                                    /*close_acquire_fence=*/false, &rect, mapUsage, addr);
     if (status) {
-        return AIMAPPER_ERROR_BAD_VALUE;
+        if (status == -ENOENT) return AIMAPPER_ERROR_BAD_BUFFER;
+        return status == -EINVAL ? AIMAPPER_ERROR_BAD_VALUE : AIMAPPER_ERROR_NO_RESOURCES;
     }
 
     *outData = addr[0];

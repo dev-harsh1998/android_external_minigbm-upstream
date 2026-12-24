@@ -361,9 +361,12 @@ static int msm_bo_invalidate(struct bo *bo, struct mapping *mapping)
 
 static int msm_bo_flush(struct bo *bo, struct mapping *mapping)
 {
-	if (!msm_use_cached(bo->meta.use_flags))
-		return drv_bo_unmap(bo, mapping);
-	return msm_cache_op(mapping);
+	if (msm_use_cached(bo->meta.use_flags))
+		return msm_cache_op(mapping);
+
+	/* Order write-combined stores without invalidating the locked pointer. */
+	__atomic_thread_fence(__ATOMIC_SEQ_CST);
+	return 0;
 }
 
 static int msm_bo_create_for_modifier(struct bo *bo, uint32_t width, uint32_t height,
@@ -454,6 +457,7 @@ const struct backend backend_msm = {
 	.bo_unmap = drv_bo_munmap,
 	.bo_invalidate = msm_bo_invalidate,
 	.bo_flush = msm_bo_flush,
+	.unmap_after_flush = true,
 	.resolve_format_and_use_flags = drv_resolve_format_and_use_flags_helper,
 };
 #endif /* DRV_MSM */

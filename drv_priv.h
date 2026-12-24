@@ -102,7 +102,9 @@ struct backend {
 	void *(*bo_map)(struct bo *bo, struct vma *vma, uint32_t map_flags);
 	int (*bo_unmap)(struct bo *bo, struct vma *vma);
 	int (*bo_invalidate)(struct bo *bo, struct mapping *mapping);
+	/* An explicit flush must never consume the caller's mapping reference. */
 	int (*bo_flush)(struct bo *bo, struct mapping *mapping);
+	bool unmap_after_flush;
 	int (*bo_get_plane_fd)(struct bo *bo, size_t plane);
 	uint32_t (*bo_get_map_stride)(struct bo *bo);
 	void (*resolve_format_and_use_flags)(struct driver *drv, uint32_t format,

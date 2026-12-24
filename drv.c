@@ -589,6 +589,8 @@ destroy_bo:
 	return NULL;
 }
 
+static int drv_bo_unmap_locked(struct bo *bo, struct mapping *mapping);
+
 void *drv_bo_map(struct bo *bo, const struct rectangle *rect, uint32_t map_flags,
 		 struct mapping **map_data, size_t plane)
 {
@@ -597,15 +599,12 @@ void *drv_bo_map(struct bo *bo, const struct rectangle *rect, uint32_t map_flags
 	uint8_t *addr;
 	struct mapping mapping = { 0 };
 
-	assert(rect->width >= 0);
-	assert(rect->height >= 0);
-	assert(rect->x + rect->width <= drv_bo_get_width(bo));
-	assert(rect->y + rect->height <= drv_bo_get_height(bo));
-	assert(BO_MAP_READ_WRITE & map_flags);
-	/* No CPU access for protected buffers. */
-	assert(!(bo->meta.use_flags & BO_USE_PROTECTED));
-
-	if (bo->is_test_buffer)
+	*map_data = NULL;
+	if (!rect || !rect->width || !rect->height || rect->x > bo->meta.width ||
+	    rect->width > bo->meta.width - rect->x || rect->y > bo->meta.height ||
+	    rect->height > bo->meta.height - rect->y || plane >= bo->meta.num_planes ||
+	    !(BO_MAP_READ_WRITE & map_flags) || (bo->meta.use_flags & BO_USE_PROTECTED) ||
+	    bo->is_test_buffer)
 		return MAP_FAILED;
 
 	mapping.rect = *rect;
@@ -660,24 +659,35 @@ void *drv_bo_map(struct bo *bo, const struct rectangle *rect, uint32_t map_flags
 
 success:
 	*map_data = drv_array_append(drv->mappings, &mapping);
+	if (!*map_data) {
+		if (!--mapping.vma->refcount) {
+			drv->backend->bo_unmap(bo, mapping.vma);
+			free(mapping.vma);
+		}
+		pthread_mutex_unlock(&drv->mappings_lock);
+		return MAP_FAILED;
+	}
 exact_match:
-	drv_bo_invalidate(bo, *map_data);
+	if (drv_bo_invalidate(bo, *map_data)) {
+		drv_bo_unmap_locked(bo, *map_data);
+		*map_data = NULL;
+		pthread_mutex_unlock(&drv->mappings_lock);
+		return MAP_FAILED;
+	}
 	addr = (uint8_t *)((*map_data)->vma->addr);
 	addr += drv_bo_get_plane_offset(bo, plane);
 	pthread_mutex_unlock(&drv->mappings_lock);
 	return (void *)addr;
 }
 
-int drv_bo_unmap(struct bo *bo, struct mapping *mapping)
+static int drv_bo_unmap_locked(struct bo *bo, struct mapping *mapping)
 {
 	struct driver *drv = bo->drv;
 	uint32_t i;
 	int ret = 0;
 
-	pthread_mutex_lock(&drv->mappings_lock);
-
 	if (--mapping->refcount)
-		goto out;
+		return 0;
 
 	if (!--mapping->vma->refcount) {
 		ret = drv->backend->bo_unmap(bo, mapping->vma);
@@ -691,8 +701,14 @@ int drv_bo_unmap(struct bo *bo, struct mapping *mapping)
 		}
 	}
 
-out:
-	pthread_mutex_unlock(&drv->mappings_lock);
+	return ret;
+}
+
+int drv_bo_unmap(struct bo *bo, struct mapping *mapping)
+{
+	pthread_mutex_lock(&bo->drv->mappings_lock);
+	int ret = drv_bo_unmap_locked(bo, mapping);
+	pthread_mutex_unlock(&bo->drv->mappings_lock);
 	return ret;
 }
 
@@ -733,20 +749,13 @@ int drv_bo_flush(struct bo *bo, struct mapping *mapping)
 
 int drv_bo_flush_or_unmap(struct bo *bo, struct mapping *mapping)
 {
-	int ret = 0;
-
-	assert(mapping);
-	assert(mapping->vma);
-	assert(mapping->refcount > 0);
-	assert(mapping->vma->refcount > 0);
-	assert(!(bo->meta.use_flags & BO_USE_PROTECTED));
-
-	if (bo->drv->backend->bo_flush)
-		ret = bo->drv->backend->bo_flush(bo, mapping);
-	else
-		ret = drv_bo_unmap(bo, mapping);
-
-	return ret;
+	const struct backend *backend = bo->drv->backend;
+	int ret = drv_bo_flush(bo, mapping);
+	/* Some backends retain their mapping until the last BO is destroyed. */
+	if (backend->bo_flush && !backend->unmap_after_flush)
+		return ret;
+	int unmap_ret = drv_bo_unmap(bo, mapping);
+	return ret ? ret : unmap_ret;
 }
 
 uint32_t drv_bo_get_width(struct bo *bo)

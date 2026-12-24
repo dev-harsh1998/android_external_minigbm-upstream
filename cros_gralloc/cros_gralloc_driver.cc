@@ -467,7 +467,7 @@ int32_t cros_gralloc_driver::lock(buffer_handle_t handle, int32_t acquire_fence,
 	auto buffer = get_buffer(hnd);
 	if (!buffer) {
 		ALOGE("Invalid reference (lock() called on unregistered handle).");
-		return -EINVAL;
+		return -ENOENT;
 	}
 
 	return buffer->lock(rect, map_flags, addr);

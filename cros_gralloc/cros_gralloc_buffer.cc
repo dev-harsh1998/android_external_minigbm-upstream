@@ -87,6 +87,9 @@ cros_gralloc_buffer::cros_gralloc_buffer(struct bo *acquire_bo,
 
 cros_gralloc_buffer::~cros_gralloc_buffer()
 {
+	/* Other imports can keep the BO alive after this handle is released. */
+	if (lock_data_[0])
+		drv_bo_flush_or_unmap(bo_, lock_data_[0]);
 	drv_bo_destroy(bo_);
 	if (reserved_region_addr_) {
 		munmap(reserved_region_addr_, hnd_->reserved_region_size);
@@ -357,14 +360,26 @@ int32_t cros_gralloc_buffer::decrease_refcount()
 int32_t cros_gralloc_buffer::lock(const struct rectangle *rect, uint32_t map_flags,
 				  uint8_t *addr[DRV_MAX_PLANES])
 {
-	void *vaddr = nullptr;
-
 	memset(addr, 0, DRV_MAX_PLANES * sizeof(*addr));
+	if (lockcount_ == INT32_MAX)
+		return -EOVERFLOW;
 
 	if (map_flags) {
+		const uint32_t allowed = cros_gralloc_convert_map_usage(hnd_->usage);
+		if ((map_flags & ~allowed) || (hnd_->use_flags & BO_USE_PROTECTED))
+			return -EINVAL;
+
+		/* BLOBs must support simultaneous readers and writers in place. */
+		if (hnd_->droid_format == HAL_PIXEL_FORMAT_BLOB)
+			map_flags = allowed;
+
 		if (lock_data_[0]) {
-			drv_bo_invalidate(bo_, lock_data_[0]);
-			vaddr = lock_data_[0]->vma->addr;
+			if ((map_flags & BO_MAP_WRITE) &&
+			    !(lock_data_[0]->vma->map_flags & BO_MAP_WRITE))
+				return -EINVAL;
+			int ret = drv_bo_invalidate(bo_, lock_data_[0]);
+			if (ret)
+				return ret;
 		} else {
 			struct rectangle r = *rect;
 
@@ -377,17 +392,14 @@ int32_t cros_gralloc_buffer::lock(const struct rectangle *rect, uint32_t map_fla
 				r.height = drv_bo_get_height(bo_);
 			}
 
-			vaddr = drv_bo_map(bo_, &r, map_flags, &lock_data_[0], 0);
+			if (drv_bo_map(bo_, &r, map_flags, &lock_data_[0], 0) == MAP_FAILED)
+				return -EFAULT;
 		}
 
-		if (vaddr == MAP_FAILED) {
-			ALOGE("Mapping failed.");
-			return -EFAULT;
-		}
+		auto *base = static_cast<uint8_t *>(lock_data_[0]->vma->addr);
+		for (uint32_t plane = 0; plane < hnd_->num_planes; plane++)
+			addr[plane] = base + drv_bo_get_plane_offset(bo_, plane);
 	}
-
-	for (uint32_t plane = 0; plane < hnd_->num_planes; plane++)
-		addr[plane] = static_cast<uint8_t *>(vaddr) + drv_bo_get_plane_offset(bo_, plane);
 
 	lockcount_++;
 	return 0;
@@ -400,11 +412,10 @@ int32_t cros_gralloc_buffer::unlock()
 		return -EINVAL;
 	}
 
-	if (!--lockcount_) {
-		if (lock_data_[0]) {
-			drv_bo_flush_or_unmap(bo_, lock_data_[0]);
-			lock_data_[0] = nullptr;
-		}
+	if (!--lockcount_ && lock_data_[0]) {
+		auto *mapping = lock_data_[0];
+		lock_data_[0] = nullptr;
+		return drv_bo_flush_or_unmap(bo_, mapping);
 	}
 
 	return 0;

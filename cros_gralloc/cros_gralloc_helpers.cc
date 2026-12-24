@@ -227,24 +227,15 @@ int32_t cros_gralloc_sync_wait(int32_t fence, bool close_fence)
 	 * documentation states the caller waits indefinitely on the fence if timeout < 0.
 	 */
 	int err = sync_wait(fence, 1000);
-	if (err < 0) {
-		ALOGE("Timed out on sync wait, err = %s", strerror(errno));
+	if (err < 0 && errno == ETIME) {
+		ALOGE("Timed out on sync wait");
 		err = sync_wait(fence, -1);
-		if (err < 0) {
-			ALOGE("sync wait error = %s", strerror(errno));
-			return -errno;
-		}
 	}
 
-	if (close_fence) {
-		err = close(fence);
-		if (err) {
-			ALOGE("Unable to close fence fd, err = %s", strerror(errno));
-			return -errno;
-		}
-	}
-
-	return 0;
+	int ret = err < 0 ? -errno : 0;
+	if (close_fence && close(fence) && !ret)
+		ret = -errno;
+	return ret;
 }
 
 std::string get_drm_format_string(uint32_t drm_format)

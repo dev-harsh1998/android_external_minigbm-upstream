@@ -264,14 +264,14 @@ Return<void> CrosGralloc4Mapper::lock(void* rawBuffer, uint64_t cpuUsage, const 
         return Void();
     }
 
-    if (region.width > crosHandle->width) {
+    if (region.left > crosHandle->width || region.width > crosHandle->width - region.left) {
         ALOGE("Failed to lock. Invalid region: width greater than buffer width (%d vs %d).",
               region.width, crosHandle->width);
         hidlCb(Error::BAD_VALUE, nullptr);
         return Void();
     }
 
-    if (region.height > crosHandle->height) {
+    if (region.top > crosHandle->height || region.height > crosHandle->height - region.top) {
         ALOGE("Failed to lock. Invalid region: height greater than buffer height (%d vs %d).",
               region.height, crosHandle->height);
         hidlCb(Error::BAD_VALUE, nullptr);

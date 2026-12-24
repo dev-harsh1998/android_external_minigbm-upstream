@@ -44,14 +44,20 @@ void *drv_array_append(struct drv_array *array, void *data)
 	void *item;
 
 	if (array->size >= array->allocations) {
-		void **new_items = NULL;
-		array->allocations *= 2;
-		new_items = realloc(array->items, array->allocations * sizeof(*array->items));
-		assert(new_items);
+		if (array->allocations > UINT32_MAX / 2 ||
+		    array->allocations > SIZE_MAX / sizeof(*array->items) / 2)
+			return NULL;
+		void **new_items = realloc(array->items,
+					   2 * array->allocations * sizeof(*array->items));
+		if (!new_items)
+			return NULL;
 		array->items = new_items;
+		array->allocations *= 2;
 	}
 
 	item = calloc(1, array->item_size);
+	if (!item)
+		return NULL;
 	memcpy(item, data, array->item_size);
 	array->items[array->size] = item;
 	array->size++;
@@ -73,11 +79,11 @@ void drv_array_remove(struct drv_array *array, uint32_t idx)
 
 	array->size--;
 	if ((DIV_ROUND_UP(array->allocations, 2) > array->size) && array->allocations > 2) {
-		void **new_items = NULL;
-		array->allocations = DIV_ROUND_UP(array->allocations, 2);
-		new_items = realloc(array->items, array->allocations * sizeof(*array->items));
-		assert(new_items);
-		array->items = new_items;
+		void **items = realloc(array->items, array->allocations / 2 * sizeof(*items));
+		if (items) {
+			array->items = items;
+			array->allocations /= 2;
+		}
 	}
 }
 
